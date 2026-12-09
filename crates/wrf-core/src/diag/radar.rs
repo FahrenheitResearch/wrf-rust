@@ -285,16 +285,17 @@ pub fn compute_maxdbz(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Ve
     let nxy = f.nxy();
     let nz = f.nz;
 
+    // Columns are independent; each column keeps the k order of the
+    // comparisons, so the result is the same at any thread count.
     let mut maxdbz = vec![f64::NEG_INFINITY; nxy];
-    for k in 0..nz {
-        let offset = k * nxy;
-        for ij in 0..nxy {
-            let val = dbz_3d[offset + ij];
-            if val > maxdbz[ij] {
-                maxdbz[ij] = val;
+    maxdbz.par_iter_mut().enumerate().for_each(|(ij, m)| {
+        for k in 0..nz {
+            let val = dbz_3d[k * nxy + ij];
+            if val > *m {
+                *m = val;
             }
         }
-    }
+    });
     Ok(maxdbz)
 }
 
