@@ -12,7 +12,12 @@ use crate::file::{SharedField, WrfFile};
 const CAPE_STACK_FIELDS: usize = 4;
 const EFFECTIVE_LAYER_STACK_FIELDS: usize = 6;
 
-fn cape_cache_key(parcel_type: &str, top_m: Option<f64>, lake_interp: Option<f64>) -> String {
+fn cape_cache_key(
+    t: usize,
+    parcel_type: &str,
+    top_m: Option<f64>,
+    lake_interp: Option<f64>,
+) -> String {
     let parcel_type = parcel_type.trim().to_ascii_lowercase();
     let top_m = top_m
         .map(|v| format!("{:016x}", v.to_bits()))
@@ -21,7 +26,7 @@ fn cape_cache_key(parcel_type: &str, top_m: Option<f64>, lake_interp: Option<f64
         Some(v) if v > 0.0 => format!("{:016x}", v.to_bits()),
         _ => "none".to_string(),
     };
-    format!("cape_stack_{parcel_type}_{top_m}_{lake_interp}")
+    format!("cape_stack_{t}_{parcel_type}_{top_m}_{lake_interp}")
 }
 
 fn pack_cape_stack(cape: &[f64], cin: &[f64], lcl: &[f64], lfc: &[f64]) -> Vec<f64> {
@@ -60,7 +65,7 @@ pub(crate) fn compute_cape_fields(
     lake_interp: Option<f64>,
 ) -> WrfResult<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
     let nxy = f.nx * f.ny;
-    let cache_key = cape_cache_key(parcel_type, top_m, lake_interp);
+    let cache_key = cape_cache_key(t, parcel_type, top_m, lake_interp);
     if let Some(stacked) = f.cached_field(&cache_key) {
         if let Some(fields) = unpack_cape_stack(&stacked, nxy) {
             return Ok(fields);
@@ -1210,11 +1215,58 @@ mod tests {
 
     #[test]
     fn cape_cache_key_treats_nonpositive_lake_interp_as_disabled() {
-        let none_key = cape_cache_key("sb", None, None);
-        let zero_key = cape_cache_key("SB", None, Some(0.0));
-        let neg_key = cape_cache_key("sb", None, Some(-1.0));
+        let none_key = cape_cache_key(0, "sb", None, None);
+        let zero_key = cape_cache_key(0, "SB", None, Some(0.0));
+        let neg_key = cape_cache_key(0, "sb", None, Some(-1.0));
         assert_eq!(none_key, zero_key);
         assert_eq!(none_key, neg_key);
+    }
+
+    #[test]
+    fn cape_cache_key_tracks_time() {
+        assert_ne!(
+            cape_cache_key(0, "sb", None, None),
+            cape_cache_key(1, "sb", None, None)
+        );
+        assert_ne!(
+            cape_cache_key(0, "ml", Some(3_000.0), Some(1_000.0)),
+            cape_cache_key(1, "ml", Some(3_000.0), Some(1_000.0))
+        );
+        // Not a prefix collision: t=1 vs t=11 with the same options.
+        assert_ne!(
+            cape_cache_key(1, "sb", None, None),
+            cape_cache_key(11, "sb", None, None)
+        );
+    }
+
+    /// One handle, cape stacks computed at t=0 then t=1 without getvar's
+    /// per-time cache reset in between (direct callers, or two threads on one
+    /// handle): t=1 must equal a fresh handle's t=1, bit for bit.
+    /// WRF_RUST_TWO_TIME_WRFOUT names a wrfout file with at least 2 times.
+    #[test]
+    fn cape_stack_on_one_handle_follows_time_index() {
+        let Ok(path) = std::env::var("WRF_RUST_TWO_TIME_WRFOUT") else {
+            eprintln!("WRF_RUST_TWO_TIME_WRFOUT not set: skipped");
+            return;
+        };
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<u64>>();
+        for (parcel, top_m, lake) in [
+            ("sb", None, None),
+            ("ml", None, None),
+            ("mu", None, Some(1_000.0)),
+            ("ml", Some(3_000.0), None),
+        ] {
+            let shared = WrfFile::open(&path).unwrap();
+            assert!(shared.nt >= 2, "{path}: needs 2 times");
+            let a0 = compute_cape_fields(&shared, 0, parcel, top_m, lake).unwrap();
+            let a1 = compute_cape_fields(&shared, 1, parcel, top_m, lake).unwrap();
+            let fresh = WrfFile::open(&path).unwrap();
+            let b1 = compute_cape_fields(&fresh, 1, parcel, top_m, lake).unwrap();
+            assert_ne!(bits(&a0.0), bits(&b1.0), "{parcel}: times 0 and 1 must differ");
+            for (x, y) in [(&a1.0, &b1.0), (&a1.1, &b1.1), (&a1.2, &b1.2), (&a1.3, &b1.3)] {
+                assert_eq!(bits(x), bits(y), "{parcel} {top_m:?} {lake:?}");
+            }
+        }
     }
 
     #[test]

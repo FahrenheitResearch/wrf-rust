@@ -17,11 +17,12 @@ fn resolved_storm_motion_method(opts: &ComputeOpts) -> StormMotionMethod {
         .unwrap_or(StormMotionMethod::PressureWeighted)
 }
 
-fn bunkers_cache_key(method: StormMotionMethod) -> &'static str {
-    match method {
-        StormMotionMethod::PressureWeighted => "bunkers_stack_pw",
-        StormMotionMethod::NonPressureWeighted => "bunkers_stack_npw",
-    }
+fn bunkers_cache_key(t: usize, method: StormMotionMethod) -> String {
+    let method = match method {
+        StormMotionMethod::PressureWeighted => "pw",
+        StormMotionMethod::NonPressureWeighted => "npw",
+    };
+    format!("bunkers_stack_{t}_{method}")
 }
 
 fn pack_bunkers_stack(
@@ -194,8 +195,8 @@ fn compute_bunkers_columns(
 ) -> WrfResult<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
     let storm_motion_method = resolved_storm_motion_method(opts);
     let nxy = f.nx * f.ny;
-    let cache_key = bunkers_cache_key(storm_motion_method);
-    if let Some(stacked) = f.cached_field(cache_key) {
+    let cache_key = bunkers_cache_key(t, storm_motion_method);
+    if let Some(stacked) = f.cached_field(&cache_key) {
         if let Some(fields) = unpack_bunkers_stack(&stacked, nxy) {
             return Ok(fields);
         }
@@ -268,7 +269,7 @@ fn compute_bunkers_columns(
     }
 
     let stacked = pack_bunkers_stack(&rm_u, &rm_v, &lm_u, &lm_v, &mn_u, &mn_v);
-    f.store_cached_field(cache_key.to_string(), stacked);
+    f.store_cached_field(cache_key, stacked);
     Ok((rm_u, rm_v, lm_u, lm_v, mn_u, mn_v))
 }
 
@@ -527,12 +528,20 @@ mod tests {
     #[test]
     fn bunkers_cache_key_tracks_method() {
         assert_eq!(
-            bunkers_cache_key(StormMotionMethod::PressureWeighted),
-            "bunkers_stack_pw"
+            bunkers_cache_key(0, StormMotionMethod::PressureWeighted),
+            "bunkers_stack_0_pw"
         );
         assert_eq!(
-            bunkers_cache_key(StormMotionMethod::NonPressureWeighted),
-            "bunkers_stack_npw"
+            bunkers_cache_key(0, StormMotionMethod::NonPressureWeighted),
+            "bunkers_stack_0_npw"
+        );
+    }
+
+    #[test]
+    fn bunkers_cache_key_tracks_time() {
+        assert_ne!(
+            bunkers_cache_key(0, StormMotionMethod::PressureWeighted),
+            bunkers_cache_key(1, StormMotionMethod::PressureWeighted)
         );
     }
 }

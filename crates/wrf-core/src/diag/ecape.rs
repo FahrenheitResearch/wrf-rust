@@ -266,7 +266,11 @@ fn build_surface_augmented_ecape_column(
     (pressure_pa, height_m, temp_k, dewpoint_k, u_ms, v_ms)
 }
 
-fn ecape_cache_key(opts: &ComputeOpts, resolved: ResolvedEcapeOpts) -> Option<String> {
+fn ecape_cache_key(
+    t: usize,
+    opts: &ComputeOpts,
+    resolved: ResolvedEcapeOpts,
+) -> Option<String> {
     let parcel_type = ecape_parcel_cache_slug(resolved.parcel);
     let storm_motion_type = if opts.storm_motion.is_some() {
         "user_defined"
@@ -300,7 +304,7 @@ fn ecape_cache_key(opts: &ComputeOpts, resolved: ResolvedEcapeOpts) -> Option<St
     };
 
     Some(format!(
-        "ecape_stack_{parcel_type}_{storm_motion_type}_{entrainment}_{pseudoadiabatic}_{lake_interp}_{storm_motion}_{strict}"
+        "ecape_stack_{t}_{parcel_type}_{storm_motion_type}_{entrainment}_{pseudoadiabatic}_{lake_interp}_{storm_motion}_{strict}"
     ))
 }
 
@@ -371,7 +375,7 @@ fn compute_ecape_fields(
     let resolved = resolve_ecape_opts(opts)?;
 
     let nxy = f.nx * f.ny;
-    if let Some(key) = ecape_cache_key(opts, resolved) {
+    if let Some(key) = ecape_cache_key(t, opts, resolved) {
         if let Some(stacked) = f.cached_field(&key) {
             if let Some(fields) = unpack_ecape_stack(&stacked, nxy) {
                 return Ok(fields);
@@ -491,7 +495,7 @@ fn compute_ecape_fields(
         el.push(result.summary.el);
     }
 
-    if let Some(key) = ecape_cache_key(opts, resolved) {
+    if let Some(key) = ecape_cache_key(t, opts, resolved) {
         let stacked = pack_ecape_stack(&ecape, &ncape, &cape, &cin, &lfc, &el);
         f.store_cached_field(key, stacked);
     }
@@ -635,7 +639,7 @@ mod tests {
         });
 
         let resolved = resolve_ecape_opts(&opts).unwrap();
-        assert!(ecape_cache_key(&opts, resolved).is_none());
+        assert!(ecape_cache_key(0, &opts, resolved).is_none());
     }
 
     #[test]
@@ -654,8 +658,18 @@ mod tests {
         assert_eq!(alias_resolved.parcel, canonical_resolved.parcel);
         assert_eq!(alias_resolved.storm_motion, canonical_resolved.storm_motion);
         assert_eq!(
-            ecape_cache_key(&alias_opts, alias_resolved),
-            ecape_cache_key(&canonical_opts, canonical_resolved)
+            ecape_cache_key(0, &alias_opts, alias_resolved),
+            ecape_cache_key(0, &canonical_opts, canonical_resolved)
+        );
+    }
+
+    #[test]
+    fn ecape_cache_key_tracks_time() {
+        let opts = base_opts();
+        let resolved = resolve_ecape_opts(&opts).unwrap();
+        assert_ne!(
+            ecape_cache_key(0, &opts, resolved),
+            ecape_cache_key(1, &opts, resolved)
         );
     }
 
@@ -666,8 +680,8 @@ mod tests {
         strict_opts.ecape_strict = Some(true);
 
         assert_ne!(
-            ecape_cache_key(&silent_opts, resolve_ecape_opts(&silent_opts).unwrap()),
-            ecape_cache_key(&strict_opts, resolve_ecape_opts(&strict_opts).unwrap())
+            ecape_cache_key(0, &silent_opts, resolve_ecape_opts(&silent_opts).unwrap()),
+            ecape_cache_key(0, &strict_opts, resolve_ecape_opts(&strict_opts).unwrap())
         );
     }
 
@@ -681,8 +695,8 @@ mod tests {
         left_opts.storm_motion_type = Some("bunkers_lm".into());
 
         assert_eq!(
-            ecape_cache_key(&right_opts, resolve_ecape_opts(&right_opts).unwrap()),
-            ecape_cache_key(&left_opts, resolve_ecape_opts(&left_opts).unwrap())
+            ecape_cache_key(0, &right_opts, resolve_ecape_opts(&right_opts).unwrap()),
+            ecape_cache_key(0, &left_opts, resolve_ecape_opts(&left_opts).unwrap())
         );
     }
 
