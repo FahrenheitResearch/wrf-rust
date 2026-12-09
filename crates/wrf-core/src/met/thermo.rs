@@ -548,12 +548,70 @@ impl SegmentCache {
     }
 }
 
+/// Levels evaluated per step of [`last_positive_el`] (two lane groups).
+const TOP_DOWN_BLOCK: usize = 2 * LANES;
+
+/// Pass 1 of the reference reduced to what pass 2 reads, scanning down from
+/// the top level: `None` when no level from `start_idx` up is buoyant (then
+/// the reference returns `(0, 0, h_lcl, NaN)`), else the `el_p` the
+/// reference's bottom-up loop ends with. Buoyancy at level `i` is
+/// `virtual_temp(t, p_i, t) - tv_env_i` with `t = satlift(p_i, thetam)`, as in
+/// the bottom-up loop; `b > 0.0` is the same test (false for NaN).
+fn last_positive_el(
+    sc: &ParcelScratch,
+    bufs: &mut AscentBufs,
+    start_idx: usize,
+    thetam: f64,
+    wtm: f64,
+) -> Option<f64> {
+    let p = &sc.p;
+    let n = p.len();
+    // b[i - start_idx] for the levels computed so far (all above `hi`)
+    bufs.b.clear();
+    bufs.b.resize(n - start_idx, f64::NAN);
+    let mut hi = n;
+    while hi > start_idx {
+        let lo = hi.saturating_sub(TOP_DOWN_BLOCK).max(start_idx);
+        satlift_many(hi - lo, |j| (p[lo + j], sc.pwrp[lo + j]), thetam, wtm, &mut bufs.tp);
+        for j in 0..hi - lo {
+            let i = lo + j;
+            let t_parc = bufs.tp[j];
+            let tv_parc = virtual_temp(t_parc, p[i], t_parc);
+            bufs.b[i - start_idx] = tv_parc - sc.tv_env[i];
+        }
+        for i in (lo..hi).rev() {
+            let buoy_prev = bufs.b[i - start_idx];
+            if buoy_prev > 0.0 {
+                if i == n - 1 {
+                    return Some(p[n - 1]);
+                }
+                // the exit from the last positive run, as the bottom-up loop
+                // computes it at level i + 1 (computed in this or the block
+                // above)
+                let p_prev = p[i];
+                let p_curr = p[i + 1];
+                let buoyancy = bufs.b[i + 1 - start_idx];
+                return Some(if buoyancy != buoy_prev {
+                    let frac = (0.0 - buoy_prev) / (buoyancy - buoy_prev);
+                    p_prev + frac * (p_curr - p_prev)
+                } else {
+                    p_curr
+                });
+            }
+        }
+        hi = lo;
+    }
+    None
+}
+
 /// Passes 1 and 2 of `cape_cin_core_reference` after parcel selection, on the
 /// scratch profile. `cache = Some((cache, k))`: the scratch profile is
 /// `[level k] ++ levels k..` of a strictly decreasing column, so scratch index
 /// `s >= 1` is absolute level `k + s - 1`. `cin_floor`: return as soon as the
 /// running CIN is below it (CIN never increases, so a caller that only asks
-/// `cin >= cin_floor` gets the same answer).
+/// `cin >= cin_floor` gets the same answer). With `cache = Some(..)` (the
+/// effective-inflow scan, which reads only CAPE and CIN) the returned LFC
+/// height is NaN: pass 1 then skips the levels below the last buoyant one.
 #[allow(clippy::too_many_arguments)]
 fn parcel_ascent(
     sc: &ParcelScratch,
@@ -579,11 +637,6 @@ fn parcel_ascent(
     let wtm = wobf(thetam);
 
     // --- PASS 1 ---
-    let mut el_p = p_lcl;
-    let mut lfc_p = p_lcl;
-    let mut found_positive_layer = false;
-    let mut in_pos_layer = false;
-
     let mut start_idx = 0;
     for i in 0..n {
         if p_prof[i] <= p_lcl {
@@ -649,8 +702,27 @@ fn parcel_ascent(
         }
     }
 
+    let (el_p, h_lfc) = if cache.is_some() {
+        // Effective-inflow scan: its caller never reads h_lfc, so pass 1 only
+        // has to give what pass 2 reads: whether any level is buoyant and
+        // el_p. In the bottom-up loop below, el_p ends as set by the LAST
+        // positive run: p[n-1] if that run reaches the top level, else the
+        // crossing between its highest level i and i + 1, interpolated from
+        // b[i] and b[i + 1]. Scanning down from the top, the first level found
+        // with b > 0 is that i; the levels below it are not needed. Each
+        // buoyancy is the same per-level expression as below (satlift lanes
+        // do each level's scalar arithmetic, whatever the grouping).
+        match last_positive_el(sc, bufs, start_idx, thetam, wtm) {
+            Some(el) => (el, f64::NAN),
+            None => return (0.0, 0.0, h_lcl, f64::NAN),
+        }
+    } else {
     // --- PASS 1: buoyancy at every level from start_idx up (the reference
     // computes every one of them too), several levels at a time ---
+    let mut el_p = p_lcl;
+    let mut lfc_p = p_lcl;
+    let mut found_positive_layer = false;
+    let mut in_pos_layer = false;
     let buoy_at = |j: usize| -> f64 {
         let pj = p_prof[j];
         let t_parc = satlift_pw(pj, sc.pwrp[j], thetam, wtm);
@@ -726,7 +798,8 @@ fn parcel_ascent(
     if lfc_p.is_nan() || lfc_p > p_lcl {
         lfc_p = p_lcl;
     }
-    let h_lfc = get_height_at_pres(lfc_p, p_prof, height_agl);
+    (el_p, get_height_at_pres(lfc_p, p_prof, height_agl))
+    };
 
     // --- PASS 2 ---
     let mut p_top_limit = el_p;
