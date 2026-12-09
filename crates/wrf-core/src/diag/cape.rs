@@ -282,7 +282,7 @@ pub(crate) fn find_effective_inflow_layer(
             break;
         }
 
-        let (cape_k, cin_k, _, _) = crate::met::thermo::cape_cin_core(
+        let (cape_k, cin_k, _, _) = crate::met::thermo::cape_cin_core_reference(
             &p_prof[k..],
             &t_prof[k..],
             &td_prof[k..],
@@ -308,6 +308,81 @@ pub(crate) fn find_effective_inflow_layer(
         } else if eff_base.is_some() {
             break;
         }
+    }
+
+    let (base_idx, top_idx, mu_idx) = match (eff_base, eff_top, mu_idx) {
+        (Some(base_idx), Some(top_idx), Some(mu_idx)) => (base_idx, top_idx, mu_idx),
+        _ => return None,
+    };
+
+    let mu_el_h = if p_prof.len() - mu_idx >= 2 {
+        crate::met::thermo::el(&p_prof[mu_idx..], &t_prof[mu_idx..], &td_prof[mu_idx..]).and_then(
+            |(el_pres, _)| {
+                if el_pres > 0.0 {
+                    Some(crate::met::thermo::get_height_at_pres(
+                        el_pres, p_prof, h_prof,
+                    ))
+                } else {
+                    None
+                }
+            },
+        )
+    } else {
+        None
+    };
+
+    Some(EffectiveLayerColumn {
+        base_idx,
+        base_h: h_prof[base_idx],
+        top_h: h_prof[top_idx],
+        mu_cape,
+        mu_el_h,
+    })
+}
+
+/// Same result as [`find_effective_inflow_layer`], bit for bit. The parcel
+/// ascents share per-column tables and interior sub-steps, and a parcel stops
+/// as soon as its CIN is below -250 J/kg: CIN only decreases (or becomes NaN)
+/// along the ascent, so `cin_k >= -250.0` is false either way and its CAPE is
+/// never read. Columns that are not strictly decreasing in pressure take the
+/// reference path.
+pub(crate) fn find_effective_inflow_layer_fast(
+    ec: &mut crate::met::thermo::EffectiveColumnScratch,
+    p_prof: &[f64],
+    t_prof: &[f64],
+    td_prof: &[f64],
+    h_prof: &[f64],
+) -> Option<EffectiveLayerColumn> {
+    let mut eff_base: Option<usize> = None;
+    let mut eff_top: Option<usize> = None;
+    let mut mu_cape = 0.0f64;
+    let mut mu_idx: Option<usize> = None;
+
+    let scanned = crate::met::thermo::effective_parcels_scan(
+        ec,
+        p_prof,
+        t_prof,
+        td_prof,
+        h_prof,
+        -250.0,
+        |k, cape_k, cin_k| {
+            if cape_k >= 100.0 && cin_k >= -250.0 {
+                if eff_base.is_none() {
+                    eff_base = Some(k);
+                }
+                eff_top = Some(k);
+                if cape_k > mu_cape {
+                    mu_cape = cape_k;
+                    mu_idx = Some(k);
+                }
+                true
+            } else {
+                eff_base.is_none()
+            }
+        },
+    );
+    if !scanned {
+        return find_effective_inflow_layer(p_prof, t_prof, td_prof, h_prof);
     }
 
     let (base_idx, top_idx, mu_idx) = match (eff_base, eff_top, mu_idx) {
@@ -366,11 +441,13 @@ pub(crate) fn effective_inflow_layer_grid(
     stacked
         .par_chunks_mut(EFFECTIVE_LAYER_STACK_FIELDS)
         .enumerate()
-        .for_each(|(ij, values)| {
+        .for_each_init(crate::met::thermo::EffectiveColumnScratch::default, |ec, (ij, values)| {
             let (p_prof, t_prof, td_prof, h_prof) = build_surface_augmented_thermo_column(
                 &pres_hpa, &tc, &qv, &h_agl, psfc[ij], t2[ij], q2[ij], nz, nxy, ij,
             );
-            if let Some(layer) = find_effective_inflow_layer(&p_prof, &t_prof, &td_prof, &h_prof) {
+            if let Some(layer) =
+                find_effective_inflow_layer_fast(ec, &p_prof, &t_prof, &td_prof, &h_prof)
+            {
                 values[0] = layer.base_idx as f64;
                 values[1] = layer.base_h;
                 values[2] = layer.top_h;
@@ -941,6 +1018,121 @@ mod tests {
         assert!(layer.top_h > layer.base_h);
         assert!(expected_top_idx < h_prof.len() - 1);
         assert_eq!(layer.top_h, h_prof[expected_top_idx]);
+    }
+
+    /// Deterministic pseudo-random soundings: 56 levels, moist or dry boundary
+    /// layers, inversions, near-duplicate levels (closer than 0.01 hPa), and a
+    /// few non-monotone / NaN columns that must take the reference path.
+    fn synthetic_columns(count: usize) -> Vec<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rnd = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut cols = Vec::with_capacity(count);
+        for c in 0..count {
+            let nz = 56;
+            let psfc = 960.0 + 60.0 * rnd();
+            let t_sfc = 5.0 + 30.0 * rnd();
+            let spread_sfc = 0.5 + 15.0 * rnd();
+            let inv = rnd();
+            let mut p = Vec::with_capacity(nz + 1);
+            let mut t = Vec::with_capacity(nz + 1);
+            let mut td = Vec::with_capacity(nz + 1);
+            let mut h = Vec::with_capacity(nz + 1);
+            let mut z = 0.0;
+            p.push(psfc);
+            t.push(t_sfc);
+            td.push(t_sfc - spread_sfc);
+            h.push(0.0);
+            let mut pk = psfc - 1.0 - 3.0 * rnd();
+            for k in 0..nz {
+                let frac = k as f64 / nz as f64;
+                z += 30.0 + 400.0 * frac + 50.0 * rnd();
+                let lapse = if frac < 0.15 && inv < 0.3 { -0.004 } else { 0.0065 + 0.002 * rnd() };
+                let tk = t[t.len() - 1] - lapse * (z - h[h.len() - 1]);
+                let spread = spread_sfc * (0.5 + frac * 4.0) + 3.0 * rnd();
+                p.push(pk);
+                t.push(tk);
+                td.push(tk - spread);
+                h.push(z);
+                let dp = if c % 17 == 3 && k == 10 { 0.005 } else { 3.0 + 25.0 * frac + 4.0 * rnd() };
+                pk = (pk - dp).max(20.0 + 20.0 * (1.0 - frac));
+            }
+            if c % 53 == 7 {
+                // Equal neighbouring pressures (not strictly decreasing).
+                p[5] = p[4];
+            }
+            if c % 61 == 11 {
+                t[20] = f64::NAN;
+            }
+            if c % 67 == 13 {
+                p[30] = f64::NAN;
+            }
+            cols.push((p, t, td, h));
+        }
+        cols
+    }
+
+    #[test]
+    fn cape_cin_core_matches_reference_bit_for_bit() {
+        for (p, t, td, h) in synthetic_columns(400) {
+            let (p_lv, t_lv, td_lv, h_lv) = (&p[1..], &t[1..], &td[1..], &h[1..]);
+            for parcel in ["sb", "ml", "mu"] {
+                for top in [None, Some(3000.0)] {
+                    for (ps, t2, td2) in [(p[0], t[0], td[0]), (p[0] * 100.0, t[0] + 273.15, td[0] + 273.15)] {
+                        let (pp, tt, dd): (Vec<f64>, Vec<f64>, Vec<f64>) = if ps > 2000.0 {
+                            (
+                                p_lv.iter().map(|v| v * 100.0).collect(),
+                                t_lv.iter().map(|v| v + 273.15).collect(),
+                                td_lv.iter().map(|v| v + 273.15).collect(),
+                            )
+                        } else {
+                            (p_lv.to_vec(), t_lv.to_vec(), td_lv.to_vec())
+                        };
+                        let a = crate::met::thermo::cape_cin_core(
+                            &pp, &tt, &dd, h_lv, ps, t2, td2, parcel, 100.0, 300.0, top,
+                        );
+                        let b = crate::met::thermo::cape_cin_core_reference(
+                            &pp, &tt, &dd, h_lv, ps, t2, td2, parcel, 100.0, 300.0, top,
+                        );
+                        assert_eq!(
+                            [a.0.to_bits(), a.1.to_bits(), a.2.to_bits(), a.3.to_bits()],
+                            [b.0.to_bits(), b.1.to_bits(), b.2.to_bits(), b.3.to_bits()],
+                            "parcel {parcel} top {top:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effective_inflow_fast_matches_reference_bit_for_bit() {
+        let mut ec = crate::met::thermo::EffectiveColumnScratch::default();
+        let mut with_layer = 0;
+        for (p, t, td, h) in synthetic_columns(600) {
+            let a = find_effective_inflow_layer_fast(&mut ec, &p, &t, &td, &h);
+            let b = find_effective_inflow_layer(&p, &t, &td, &h);
+            let key = |l: Option<EffectiveLayerColumn>| {
+                l.map(|l| {
+                    (
+                        l.base_idx,
+                        l.base_h.to_bits(),
+                        l.top_h.to_bits(),
+                        l.mu_cape.to_bits(),
+                        l.mu_el_h.map(f64::to_bits),
+                    )
+                })
+            };
+            if b.is_some() {
+                with_layer += 1;
+            }
+            assert_eq!(key(a), key(b));
+        }
+        assert!(with_layer > 50, "synthetic set must exercise real layers: {with_layer}");
     }
 
     #[test]
