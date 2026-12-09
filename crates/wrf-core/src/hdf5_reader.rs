@@ -2608,27 +2608,81 @@ fn enumerate_btree_v2_node(
 // ---------------------------------------------------------------------------
 
 fn decompress_chunk(data: &[u8], filters: &[Filter], expected_size: usize) -> WrfResult<Vec<u8>> {
-    let mut buf = data.to_vec();
-
-    // Apply filters in reverse pipeline order
+    // Apply filters in reverse pipeline order (the input of the first filter
+    // is the chunk itself: no copy of it is made first)
+    let mut buf: Option<Vec<u8>> = None;
     for filter in filters.iter().rev() {
-        match filter {
+        let input: &[u8] = buf.as_deref().unwrap_or(data);
+        let next = match filter {
             Filter::Deflate { .. } => {
-                let mut decoder = ZlibDecoder::new(&buf[..]);
+                let mut decoder = ZlibDecoder::new(input);
                 let mut decompressed = Vec::with_capacity(expected_size);
                 decoder.read_to_end(&mut decompressed).map_err(io_err)?;
-                buf = decompressed;
+                decompressed
             }
-            Filter::Shuffle { element_size } => {
-                buf = unshuffle(&buf, *element_size as usize);
+            Filter::Shuffle { element_size } => unshuffle(input, *element_size as usize),
+        };
+        buf = Some(next);
+    }
+
+    Ok(buf.unwrap_or_else(|| data.to_vec()))
+}
+
+/// Same bytes as [`unshuffle_reference`]: output byte `i * element_size + b`
+/// is input byte `b * num_elements + i`. For 4- and 8-byte elements the
+/// element-major loop reads the byte planes side by side.
+fn unshuffle(data: &[u8], element_size: usize) -> Vec<u8> {
+    if element_size <= 1 || data.is_empty() {
+        return data.to_vec();
+    }
+    let n = data.len();
+    let num_elements = n / element_size;
+    let mut output = vec![0u8; n];
+
+    match element_size {
+        4 => {
+            let (p0, rest) = data.split_at(num_elements);
+            let (p1, rest) = rest.split_at(num_elements);
+            let (p2, rest) = rest.split_at(num_elements);
+            let p3 = &rest[..num_elements];
+            for (i, out) in output[..num_elements * 4].chunks_exact_mut(4).enumerate() {
+                out[0] = p0[i];
+                out[1] = p1[i];
+                out[2] = p2[i];
+                out[3] = p3[i];
+            }
+        }
+        8 => {
+            let planes: Vec<&[u8]> = (0..8)
+                .map(|b| &data[b * num_elements..(b + 1) * num_elements])
+                .collect();
+            for (i, out) in output[..num_elements * 8].chunks_exact_mut(8).enumerate() {
+                for b in 0..8 {
+                    out[b] = planes[b][i];
+                }
+            }
+        }
+        _ => {
+            for i in 0..num_elements {
+                for b in 0..element_size {
+                    output[i * element_size + b] = data[b * num_elements + i];
+                }
             }
         }
     }
 
-    Ok(buf)
+    // Copy any trailing bytes that don't fill a complete element
+    let complete = num_elements * element_size;
+    if complete < n {
+        output[complete..].copy_from_slice(&data[complete..]);
+    }
+
+    output
 }
 
-fn unshuffle(data: &[u8], element_size: usize) -> Vec<u8> {
+/// The v0.2.50 unshuffle, unchanged; the oracle of the tests for [`unshuffle`].
+#[cfg(test)]
+fn unshuffle_reference(data: &[u8], element_size: usize) -> Vec<u8> {
     if element_size <= 1 || data.is_empty() {
         return data.to_vec();
     }
@@ -2719,7 +2773,97 @@ fn copy_chunk_to_output(
 ///
 /// `shape` is the full dataset shape `[T, nz, ny, nx]`.
 /// `output` has the spatial shape `shape[1..]` (time dimension removed).
+///
+/// Writes exactly the bytes [`copy_chunk_to_output_slice_reference`] writes
+/// (the v0.2.50 element-by-element loop, kept for the tests): along the last
+/// dimension the in-bounds elements of a chunk row are one contiguous run in
+/// the chunk and in the output, so each run is copied with one `copy_from_slice`.
+/// The per-element guard of the reference (`src_start + elem_size <=
+/// chunk_data.len() && dst_start + elem_size <= output.len()`) holds for a
+/// prefix of each run (both offsets increase along it), so the run is cut to
+/// that prefix.
 fn copy_chunk_to_output_slice(
+    chunk_data: &[u8],
+    output: &mut [u8],
+    shape: &[usize],
+    chunk_shape: &[usize],
+    chunk_offsets: &[usize],
+    elem_size: usize,
+    time_index: usize,
+) {
+    let ndim = shape.len();
+    if ndim < 2 || elem_size == 0 {
+        if ndim >= 2 {
+            copy_chunk_to_output_slice_reference(
+                chunk_data, output, shape, chunk_shape, chunk_offsets, elem_size, time_index,
+            );
+        }
+        return;
+    }
+
+    let spatial_ndim = ndim - 1;
+    let local_time = time_index - chunk_offsets[0];
+    let out_shape = &shape[1..];
+    let spatial_chunk_shape = &chunk_shape[1..];
+    let last = spatial_ndim - 1;
+
+    let mut out_strides = vec![1usize; spatial_ndim];
+    for d in (0..spatial_ndim - 1).rev() {
+        out_strides[d] = out_strides[d + 1] * out_shape[d + 1];
+    }
+    let mut chunk_strides = vec![1usize; ndim];
+    for d in (0..ndim - 1).rev() {
+        chunk_strides[d] = chunk_strides[d + 1] * chunk_shape[d + 1];
+    }
+
+    let row_len = spatial_chunk_shape[last];
+    let first_last = chunk_offsets[ndim - 1];
+    if row_len == 0 || first_last >= out_shape[last] {
+        return; // no element of the chunk is in bounds along the last dimension
+    }
+    let run = row_len.min(out_shape[last] - first_last);
+    let rows: usize = spatial_chunk_shape[..last].iter().product();
+
+    let mut indices = vec![0usize; last];
+    for r in 0..rows {
+        // index of this row within the chunk's leading spatial dims (row-major)
+        let mut rem = r;
+        for d in (0..last).rev() {
+            indices[d] = rem % spatial_chunk_shape[d];
+            rem /= spatial_chunk_shape[d];
+        }
+        let mut in_bounds = true;
+        let mut out_linear = 0usize;
+        for d in 0..last {
+            let global = chunk_offsets[d + 1] + indices[d];
+            if global >= out_shape[d] {
+                in_bounds = false;
+                break;
+            }
+            out_linear += global * out_strides[d];
+        }
+        if !in_bounds {
+            continue;
+        }
+        out_linear += first_last; // out_strides[last] == 1
+
+        let src_idx = local_time * chunk_strides[0] + r * row_len;
+        let src_start = src_idx * elem_size;
+        let dst_start = out_linear * elem_size;
+        let src_room = chunk_data.len().saturating_sub(src_start) / elem_size;
+        let dst_room = output.len().saturating_sub(dst_start) / elem_size;
+        let n = run.min(src_room).min(dst_room);
+        if n > 0 {
+            let bytes = n * elem_size;
+            output[dst_start..dst_start + bytes]
+                .copy_from_slice(&chunk_data[src_start..src_start + bytes]);
+        }
+    }
+}
+
+/// The v0.2.50 element-by-element chunk copy, unchanged; the oracle of the
+/// tests for [`copy_chunk_to_output_slice`].
+fn copy_chunk_to_output_slice_reference(
     chunk_data: &[u8],
     output: &mut [u8],
     shape: &[usize],
@@ -2837,6 +2981,91 @@ mod tests {
             0x24, 0x34,
         ];
         assert_eq!(unshuffle(&shuffled, 4), original);
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn unshuffle_matches_v0_2_50_bytes() {
+        let mut rng = Lcg(7);
+        for len in [0usize, 1, 3, 4, 7, 8, 9, 16, 17, 31, 64, 65, 1000, 4099] {
+            let data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            for es in 0..10 {
+                assert_eq!(
+                    unshuffle(&data, es),
+                    unshuffle_reference(&data, es),
+                    "len {len} element size {es}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_copy_matches_v0_2_50_bytes() {
+        let mut rng = Lcg(11);
+        for case in 0..3000 {
+            let ndim = 2 + rng.below(3); // [T] + 1..3 spatial dims
+            let elem_size = [1usize, 2, 4, 8][rng.below(4)];
+            let nt = 1 + rng.below(3);
+            let mut shape = vec![nt];
+            let mut chunk_shape = vec![1 + rng.below(nt)];
+            for _ in 1..ndim {
+                shape.push(1 + rng.below(9));
+                chunk_shape.push(1 + rng.below(6));
+            }
+            let time_index = rng.below(nt);
+            let mut offsets = vec![(time_index / chunk_shape[0]) * chunk_shape[0]];
+            for d in 1..ndim {
+                // chunk origins on the chunk grid, sometimes past the edge
+                let nchunks = (shape[d] + chunk_shape[d] - 1) / chunk_shape[d] + 1;
+                offsets.push(rng.below(nchunks) * chunk_shape[d]);
+            }
+            let chunk_elems: usize = chunk_shape.iter().product();
+            // sometimes a short chunk or a short output (the per-element guard)
+            let chunk_len = if case % 7 == 0 {
+                rng.below(chunk_elems * elem_size + 1)
+            } else {
+                chunk_elems * elem_size
+            };
+            let out_elems: usize = shape[1..].iter().product();
+            let out_len = if case % 11 == 0 {
+                rng.below(out_elems * elem_size + 1)
+            } else {
+                out_elems * elem_size
+            };
+            let chunk: Vec<u8> = (0..chunk_len).map(|_| rng.next() as u8).collect();
+            let init: Vec<u8> = (0..out_len).map(|_| rng.next() as u8).collect();
+            let mut fast = init.clone();
+            let mut reference = init.clone();
+            copy_chunk_to_output_slice(
+                &chunk, &mut fast, &shape, &chunk_shape, &offsets, elem_size, time_index,
+            );
+            copy_chunk_to_output_slice_reference(
+                &chunk,
+                &mut reference,
+                &shape,
+                &chunk_shape,
+                &offsets,
+                elem_size,
+                time_index,
+            );
+            assert_eq!(
+                fast, reference,
+                "case {case}: shape {shape:?} chunk {chunk_shape:?} offsets {offsets:?} es {elem_size} t {time_index}"
+            );
+        }
     }
 
     #[test]
