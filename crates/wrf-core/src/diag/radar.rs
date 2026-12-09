@@ -94,6 +94,19 @@ fn validate_field_len(name: &str, actual: usize, expected: usize) -> WrfResult<(
     }
 }
 
+/// `x.powf(1.75)`, without the call where `x` is +0.0 or -0.0: there powf
+/// returns +0.0 (C99 / IEEE 754 pow(±0, y) for y > 0 not an odd integer),
+/// which is what this returns. Every other x (NaN, inf, negative, positive)
+/// goes to powf. Most points of a grid hold no rain, snow or graupel.
+#[inline]
+fn pow_1_75(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x.powf(1.75)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ReflectivityFactors {
     rain: f64,
@@ -101,6 +114,11 @@ struct ReflectivityFactors {
     graupel: f64,
     bright_snow: f64,
     bright_graupel: f64,
+    /// `RN0_R.powf(0.75)`, `RN0_S.powf(0.75)`, `RN0_G.powf(0.75)`: the
+    /// constant-intercept denominators, once instead of at every point.
+    rn0_r_p: f64,
+    rn0_s_p: f64,
+    rn0_g_p: f64,
 }
 
 impl ReflectivityFactors {
@@ -122,6 +140,9 @@ impl ReflectivityFactors {
             graupel,
             bright_snow: snow / ALPHA,
             bright_graupel: graupel / ALPHA,
+            rn0_r_p: RN0_R.powf(0.75),
+            rn0_s_p: RN0_S.powf(0.75),
+            rn0_g_p: RN0_G.powf(0.75),
         }
     }
 }
@@ -189,9 +210,15 @@ fn dbz_at_point(
         (RN0_R, RN0_S, RN0_G)
     };
 
-    let z_r = factors.rain * (rhoair * qra).powf(1.75) / ronv.powf(0.75);
-    let z_s = factor_s * (rhoair * qsn).powf(1.75) / sonv.powf(0.75);
-    let z_g = factor_g * (rhoair * qgr).powf(1.75) / gonv.powf(0.75);
+    let (ronv_p, sonv_p, gonv_p) = if options.use_varint {
+        (ronv.powf(0.75), sonv.powf(0.75), gonv.powf(0.75))
+    } else {
+        // the constant intercepts' powers, computed once by the same powf
+        (factors.rn0_r_p, factors.rn0_s_p, factors.rn0_g_p)
+    };
+    let z_r = factors.rain * pow_1_75(rhoair * qra) / ronv_p;
+    let z_s = factor_s * pow_1_75(rhoair * qsn) / sonv_p;
+    let z_g = factor_g * pow_1_75(rhoair * qgr) / gonv_p;
 
     // Rust and the wrf-python Fortran build both select the finite floor when
     // z_e is NaN, yielding -30 dBZ for non-finite input cells.
@@ -302,6 +329,117 @@ pub fn compute_maxdbz(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The v0.2.50 `dbz_at_point`, unchanged (powf at every point; the
+    /// intercepts through `black_box` so the compiler cannot fold them).
+    fn dbz_at_point_v0_2_50(
+        point: ReflectivityPoint,
+        options: ReflectivityOptions,
+        factors: ReflectivityFactors,
+    ) -> f64 {
+        let qvp = clamp_negative_to_zero(point.qvapor);
+        let virtual_t = point.temperature_k * (0.622 + qvp) / (0.622 * (1.0 + qvp));
+        let rhoair = point.pressure_pa / (RD * virtual_t);
+        let (qra, qsn) =
+            rain_and_snow_for_dbz(point.qrain, point.qsnow, options.sn0, point.temperature_k);
+        let qgr = clamp_negative_to_zero(point.qgraupel);
+        let (factor_s, factor_g) = if options.use_liqskin && point.temperature_k > CELKEL {
+            (factors.bright_snow, factors.bright_graupel)
+        } else {
+            (factors.snow, factors.graupel)
+        };
+        let (ronv, sonv, gonv) = if options.use_varint {
+            let temp_c = (point.temperature_k - CELKEL).min(-0.001);
+            let sonv_v = (2.0e6 * (-0.12 * temp_c).exp()).min(2.0e8);
+            let gonv_v = if qgr > R1 {
+                let g = 2.38 * (PI * RHO_G / (rhoair * qgr)).powf(0.92);
+                g.max(1.0e4).min(GON)
+            } else {
+                GON
+            };
+            let ronv_v = if qra > R1 {
+                RON_CONST1R * ((RON_QR0 - qra) / RON_DELQR0).tanh() + RON_CONST2R
+            } else {
+                RON2
+            };
+            (ronv_v, sonv_v, gonv_v)
+        } else {
+            (
+                std::hint::black_box(RN0_R),
+                std::hint::black_box(RN0_S),
+                std::hint::black_box(RN0_G),
+            )
+        };
+        let z_r = factors.rain * (rhoair * qra).powf(1.75) / ronv.powf(0.75);
+        let z_s = factor_s * (rhoair * qsn).powf(1.75) / sonv.powf(0.75);
+        let z_g = factor_g * (rhoair * qgr).powf(1.75) / gonv.powf(0.75);
+        let z_e = (z_r + z_s + z_g).max(0.001);
+        10.0 * z_e.log10()
+    }
+
+    #[test]
+    fn pow_1_75_is_powf_bit_for_bit() {
+        let mut x = 0x1234_5678_9abc_def0_u64;
+        let mut vals = vec![0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e-300, -1e-300];
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            vals.push(f64::from_bits(x));
+            vals.push((x >> 11) as f64 / (1u64 << 53) as f64 * 1e-2);
+        }
+        for v in vals {
+            assert_eq!(pow_1_75(v).to_bits(), v.powf(1.75).to_bits(), "x = {v:e}");
+        }
+    }
+
+    #[test]
+    fn dbz_at_point_matches_v0_2_50_bit_for_bit() {
+        let factors = ReflectivityFactors::new();
+        let mut x = 99_u64;
+        let mut u = || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for case in 0..300_000 {
+            let q = |u: f64, w: f64| -> f64 {
+                // a third of the points dry, some negative, some tiny, some large
+                if u < 0.33 {
+                    0.0
+                } else if u < 0.40 {
+                    -0.0
+                } else if u < 0.45 {
+                    -1e-6 * w
+                } else if u < 0.50 {
+                    1e-12 * w
+                } else {
+                    0.02 * w
+                }
+            };
+            let point = ReflectivityPoint {
+                pressure_pa: if case % 997 == 0 { f64::NAN } else { 5000.0 + 100_000.0 * u() },
+                temperature_k: if case % 991 == 0 { f64::NAN } else { 200.0 + 120.0 * u() },
+                qvapor: q(u(), u()),
+                qrain: q(u(), u()),
+                qsnow: q(u(), u()),
+                qgraupel: q(u(), u()),
+            };
+            for (sn0, use_varint, use_liqskin) in [
+                (true, false, false),
+                (false, false, false),
+                (true, true, false),
+                (true, false, true),
+                (false, true, true),
+            ] {
+                let options = ReflectivityOptions { sn0, use_varint, use_liqskin };
+                assert_eq!(
+                    dbz_at_point(point, options, factors).to_bits(),
+                    dbz_at_point_v0_2_50(point, options, factors).to_bits(),
+                    "case {case}"
+                );
+            }
+        }
+    }
 
     fn assert_point_matches_wrf_python(
         point: ReflectivityPoint,
