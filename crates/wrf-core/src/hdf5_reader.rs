@@ -2618,6 +2618,17 @@ fn decompress_chunk(data: &[u8], filters: &[Filter], expected_size: usize) -> Wr
                 let mut decoder = ZlibDecoder::new(input);
                 let mut decompressed = Vec::with_capacity(expected_size);
                 decoder.read_to_end(&mut decompressed).map_err(io_err)?;
+                // A chunk always inflates to the whole chunk. A stream cut short
+                // (a chunk truncated or overwritten at its end) gives fewer bytes
+                // without an error from the decoder; v0.2.50 then left the rest
+                // of the chunk zero in the returned array. It is an error.
+                if decompressed.len() != expected_size {
+                    return Err(WrfError::NetCdf(format!(
+                        "corrupt deflate stream: a chunk inflated to {} bytes, it holds {}",
+                        decompressed.len(),
+                        expected_size
+                    )));
+                }
                 decompressed
             }
             Filter::Shuffle { element_size } => unshuffle(input, *element_size as usize),
@@ -2994,6 +3005,49 @@ mod tests {
         }
         fn below(&mut self, n: usize) -> usize {
             (self.next() % n as u64) as usize
+        }
+    }
+
+    fn zlib(bytes: &[u8], level: u32) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
+        e.write_all(bytes).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn a_chunk_cut_short_is_an_error_not_a_zero_filled_chunk() {
+        let mut rng = Lcg(3);
+        let chunk: Vec<u8> = (0..4 * 3 * 9 * 11).map(|_| (rng.next() % 7) as u8).collect();
+        let shuffled = {
+            // the shuffle filter's write side: byte planes
+            let n = chunk.len() / 4;
+            let mut s = vec![0u8; chunk.len()];
+            for i in 0..n {
+                for b in 0..4 {
+                    s[b * n + i] = chunk[i * 4 + b];
+                }
+            }
+            s
+        };
+        let filters = [Filter::Shuffle { element_size: 4 }, Filter::Deflate { level: 4 }];
+        for level in [0, 1, 4, 9] {
+            let stream = zlib(&shuffled, level);
+            // whole stream: the chunk, as before
+            assert_eq!(decompress_chunk(&stream, &filters, chunk.len()).unwrap(), chunk);
+            assert_eq!(
+                decompress_chunk(&stream, &filters[1..], chunk.len()).unwrap(),
+                shuffled
+            );
+            // the stream cut short or its end zeroed: an error, never the bytes so far
+            for cut in [stream.len() / 2, stream.len() * 3 / 4] {
+                assert!(decompress_chunk(&stream[..cut], &filters, chunk.len()).is_err(), "level {level} cut {cut}");
+                let mut zeroed = stream.clone();
+                for b in &mut zeroed[cut..] {
+                    *b = 0;
+                }
+                assert!(decompress_chunk(&zeroed, &filters, chunk.len()).is_err(), "level {level} zeroed from {cut}");
+            }
         }
     }
 
