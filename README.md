@@ -5,17 +5,49 @@ Rust-powered WRF post-processing with Python bindings. 96 diagnostic variables, 
 ## Install
 
 ```bash
-python -m pip install --force-reinstall "wrf-rust==0.2.50"
+python -m pip install --force-reinstall "wrf-rust==0.2.51"
 ```
 
 Pre-built wheels for Python 3.10-3.14 on Linux, macOS, and Windows. No Rust toolchain, no system libraries, no conda required.
 
-`0.2.50` is the current release of the `0.2.x` compatibility line for
+`0.2.51` is the current release of the `0.2.x` compatibility line for
 applications built against `0.2.35` and later, including WRF-Runner. An
 unpinned `pip install -U wrf-rust` selects it; pinning the exact version as
 shown above keeps a plotting setup reproducible. The step from `0.2.39` to
 `0.2.50` is only a numbering choice: there are no `0.2.40` to `0.2.49`
 releases.
+
+## 0.2.51 Faster Parcels, Reflectivity and Reads, Same Values
+
+Every value is bit-identical to `0.2.50`. The only change in behaviour: a
+compressed chunk whose stream is cut short (a damaged file) now raises
+`corrupt deflate stream: a chunk inflated to N bytes, it holds M` where
+`0.2.50` returned that chunk with zeros where the data was missing.
+
+Faster, one thread, on real 49-level wrfout files: the effective inflow
+layer (and `ebwd` and effective SRH, which use it) about 3x (18.5 s to
+6.1 s on one file, 23.8 s to 8.0 s on another; a later change in this
+release took another 7-8 % off); the parcel loops of `cape`/`cin`/`lcl`/`lfc`
+(surface-based, mixed-layer, most-unstable, mixed-layer 0-3 km) 1.7x to
+1.9x; `dbz` and `maxdbz` about 2x; reading and decompressing a file's
+variables 2.45x (0.85 s to 0.34 s for 13 variables), which makes `slp` and
+`pressure` about 1.9x faster from a fresh handle. Updraft helicity, `slp`
+and `omega` columns run on all threads.
+
+Compressed variables are now inflated by
+[zlib-rs](https://crates.io/crates/zlib-rs) (pure Rust, Zlib licence)
+through flate2 instead of miniz_oxide. No C compiler or system library is
+needed.
+
+How identical was checked: every variable and every diagnostic of 62 files
+(9 real wrfout files of 5 kinds and 53 written stress files: odd chunkings,
+compression levels, NaN, dry, saturated and extreme columns, damaged
+chunks) gave the same bytes as `0.2.50` (41,096 variable reads and 13,024
+diagnostic calls, NaN payloads and -0.0 included) at 1, 3 and 16 threads,
+except the cut-short chunks above, which now raise. The effective layer and
+CAPE/CIN/LCL/LFC were also compared column by column on four real files
+(4 x 117,180 columns, 0 differences). No floating-point sum is reordered
+and no fused multiply-add is used.
 
 ## 0.2.50 Vorticity Fix, Fork-Safe Workers, Faster Frames
 
