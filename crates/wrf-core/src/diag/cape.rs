@@ -1135,6 +1135,69 @@ mod tests {
         assert!(with_layer > 50, "synthetic set must exercise real layers: {with_layer}");
     }
 
+    /// Every column of real wrfout files: the effective-layer fields and the
+    /// CAPE/CIN/LCL/LFC of sb, ml, mu (and ml capped at 3 km) from the fast
+    /// path against the v0.2.50 reference, bit for bit. Runs when
+    /// WRF_RUST_REAL_WRFOUT holds one or more paths separated by ':'.
+    #[test]
+    fn real_wrfout_columns_match_reference_bit_for_bit() {
+        let Ok(paths) = std::env::var("WRF_RUST_REAL_WRFOUT") else {
+            eprintln!("WRF_RUST_REAL_WRFOUT not set: skipped");
+            return;
+        };
+        for path in paths.split(':').filter(|p| !p.is_empty()) {
+            let f = WrfFile::open(path).expect("open wrfout");
+            let t = 0;
+            let pres_hpa = f.pressure_hpa(t).unwrap();
+            let tc = f.temperature_c(t).unwrap();
+            let qv = f.qvapor(t).unwrap();
+            let h_agl = f.height_agl(t).unwrap();
+            let psfc = f.psfc(t).unwrap();
+            let t2 = f.t2_lake_corrected(t, 1000.0).unwrap();
+            let q2 = f.q2_lake_corrected(t, 1000.0).unwrap();
+            let (nz, nxy) = (f.nz, f.nx * f.ny);
+            let bad: usize = (0..nxy)
+                .into_par_iter()
+                .map_init(crate::met::thermo::EffectiveColumnScratch::default, |ec, ij| {
+                    let (p, tt, td, h) = build_surface_augmented_thermo_column(
+                        &pres_hpa, &tc, &qv, &h_agl, psfc[ij], t2[ij], q2[ij], nz, nxy, ij,
+                    );
+                    let key = |l: Option<EffectiveLayerColumn>| {
+                        l.map(|l| {
+                            (
+                                l.base_idx,
+                                l.base_h.to_bits(),
+                                l.top_h.to_bits(),
+                                l.mu_cape.to_bits(),
+                                l.mu_el_h.map(f64::to_bits),
+                            )
+                        })
+                    };
+                    let mut bad = (key(find_effective_inflow_layer_fast(ec, &p, &tt, &td, &h))
+                        != key(find_effective_inflow_layer(&p, &tt, &td, &h)))
+                        as usize;
+                    for (parcel, top) in [("sb", None), ("ml", None), ("mu", None), ("ml", Some(3000.0))] {
+                        let args = (&p[1..], &tt[1..], &td[1..], &h[1..]);
+                        let a = crate::met::thermo::cape_cin_core(
+                            args.0, args.1, args.2, args.3, p[0], tt[0], td[0], parcel, 100.0, 300.0, top,
+                        );
+                        let b = crate::met::thermo::cape_cin_core_reference(
+                            args.0, args.1, args.2, args.3, p[0], tt[0], td[0], parcel, 100.0, 300.0, top,
+                        );
+                        if [a.0.to_bits(), a.1.to_bits(), a.2.to_bits(), a.3.to_bits()]
+                            != [b.0.to_bits(), b.1.to_bits(), b.2.to_bits(), b.3.to_bits()]
+                        {
+                            bad += 1;
+                        }
+                    }
+                    bad
+                })
+                .sum();
+            eprintln!("{path}: {nxy} columns, {bad} differences");
+            assert_eq!(bad, 0, "{path}");
+        }
+    }
+
     #[test]
     fn cape_stack_round_trip_preserves_field_order() {
         let stacked = pack_cape_stack(&[1.0, 2.0], &[3.0, 4.0], &[5.0, 6.0], &[7.0, 8.0]);
