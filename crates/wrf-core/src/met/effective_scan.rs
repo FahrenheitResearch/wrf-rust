@@ -1756,6 +1756,19 @@ mod tests {
     /// from every level to the next, against the reference.
     #[test]
     fn parcels_of_folded_columns_match_the_reference() {
+        type Ascent = fn(
+            &[f64],
+            &[f64],
+            &[f64],
+            &[f64],
+            f64,
+            f64,
+            f64,
+            &str,
+            f64,
+            f64,
+            Option<f64>,
+        ) -> (f64, f64, f64, f64);
         let mut rnd = random(6);
         for i in 0..5_000 {
             let (mut p, t, td) = sounding(&mut rnd);
@@ -1767,19 +1780,7 @@ mod tests {
                 ("mu", None),
                 ("ml", Some(3000.0)),
             ] {
-                let run = |f: fn(
-                    &[f64],
-                    &[f64],
-                    &[f64],
-                    &[f64],
-                    f64,
-                    f64,
-                    f64,
-                    &str,
-                    f64,
-                    f64,
-                    Option<f64>,
-                ) -> (f64, f64, f64, f64)| {
+                let run = |f: Ascent| {
                     let v = f(
                         &p[1..],
                         &t[1..],
