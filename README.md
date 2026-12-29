@@ -19,8 +19,9 @@ releases.
 
 ## 0.2.52 Faster Effective Inflow Layer, Same Values
 
-Every value compared is bit-identical to `0.2.51`, and nothing changes in
-behaviour, arguments or defaults.
+Every value compared is bit-identical to `0.2.51`. The only change in
+behaviour: `slp` and `pvo` of a file with a single model level raise an error
+that says so, where `0.2.51` ended with a Rust panic.
 
 Faster: the effective inflow layer, and with it `effective_cape`,
 `effective_srh`, `ebwd` and the effective-layer forms of STP and SCP. On one

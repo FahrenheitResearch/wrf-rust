@@ -4,7 +4,7 @@
 use rayon::prelude::*;
 
 use crate::compute::ComputeOpts;
-use crate::error::WrfResult;
+use crate::error::{WrfError, WrfResult};
 use crate::file::WrfFile;
 use crate::grid::par_to_vec;
 
@@ -77,6 +77,9 @@ pub fn compute_slp(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResult<Vec<
 
     let nxy = f.nxy();
     let nz = f.nz;
+    if nz < 2 {
+        return Err(WrfError::Compute(format!("slp needs two model levels, the file has {nz}")));
+    }
 
     let mut slp = vec![0.0f64; nxy];
 

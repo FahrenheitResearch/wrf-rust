@@ -471,7 +471,12 @@ fn cape_cin_core_scratch(
         _ => (psfc_val, t2m_val, td2m_val), // "sb" default
     };
 
-    parcel_ascent(sc, bufs, p_start, t_start, td_start, top_m)
+    parcel_ascent(sc, bufs, p_start, t_start, td_start, top_m).unwrap_or_else(|| {
+        cape_cin_core_reference(
+            p_prof, t_prof, td_prof, height_agl, psfc, t2m, td2m, parcel_type, ml_depth, mu_depth,
+            top_m,
+        )
+    })
 }
 
 /// `satlift` with `(p / 1000)^ROCP` and `wobf(thetam)` supplied by the caller.
@@ -760,8 +765,13 @@ fn segment_steps(
     }
 }
 
+/// The deepest moist ascent (hPa) whose sub-steps are stored. One of a pressure
+/// no atmosphere has (a damaged file) would take all memory.
+const MAX_STORED_DEPTH: f64 = 1.0e6;
+
 /// Passes 1 and 2 of `cape_cin_core_reference` after parcel selection, on the
-/// scratch profile.
+/// scratch profile. `None` for an ascent deeper than [`MAX_STORED_DEPTH`],
+/// which is left to that function.
 fn parcel_ascent(
     sc: &ParcelScratch,
     bufs: &mut AscentBufs,
@@ -769,7 +779,7 @@ fn parcel_ascent(
     t_start: f64,
     td_start: f64,
     top_m: Option<f64>,
-) -> (f64, f64, f64, f64) {
+) -> Option<(f64, f64, f64, f64)> {
     let v = sc.view();
     let p_prof = v.p;
     let height_agl = &sc.h;
@@ -853,7 +863,7 @@ fn parcel_ascent(
     }
 
     if !found_positive_layer {
-        return (0.0, 0.0, h_lcl, f64::NAN);
+        return Some((0.0, 0.0, h_lcl, f64::NAN));
     }
 
     if lfc_p.is_nan() || lfc_p > p_lcl {
@@ -877,6 +887,10 @@ fn parcel_ascent(
         }
     }
 
+    if p_lcl - p_top_limit > MAX_STORED_DEPTH {
+        return None;
+    }
+
     // Dry CIN from the surface to the LCL, then the moist ascent from the LCL
     // to the top limit: first its sub-steps, then the parcel temperatures
     // several at a time, then the sums in order.
@@ -895,7 +909,7 @@ fn parcel_ascent(
         }
     }
 
-    (total_cape, total_cin, h_lcl, h_lfc)
+    Some((total_cape, total_cin, h_lcl, h_lfc))
 }
 
 /// `virtual_temp(t, p, t)` of the saturated parcel, `t = satlift_pw(p, pwrp,
@@ -1500,6 +1514,41 @@ pub fn el(p_profile: &[f64], t_profile: &[f64], td_profile: &[f64]) -> Option<(f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pressure no atmosphere has, at one of the lowest levels: the same
+    /// values, and no buffer that grows with it.
+    #[test]
+    fn a_huge_pressure_does_not_fill_the_memory() {
+        let p: Vec<f64> = (0..40).map(|k| 1000.0 * (-0.07 * k as f64).exp()).collect();
+        let t: Vec<f64> = (0..40).map(|k| 28.0 - 2.4 * k as f64).collect();
+        let td: Vec<f64> = t.iter().map(|t| t - 4.0).collect();
+        let h: Vec<f64> = (1..41).map(|k| 550.0 * k as f64).collect();
+        let mut deep = 0;
+        for level in 0..4 {
+            for huge in [2.0e4, 9.0e5, 3.0e6, 2.0e7] {
+                let mut q = p.clone();
+                q[level] = huge;
+                let (from, parcels) = (level.min(1), ["sb", "ml", "mu"]);
+                for parcel in parcels {
+                    let run = |f: fn(
+                        &[f64], &[f64], &[f64], &[f64], f64, f64, f64, &str, f64, f64, Option<f64>,
+                    ) -> (f64, f64, f64, f64)| {
+                        let v = f(
+                            &q[from..], &t[from..], &td[from..], &h[from..], q[level], t[level],
+                            td[level], parcel, 100.0, 300.0, None,
+                        );
+                        [v.0, v.1, v.2, v.3].map(f64::to_bits)
+                    };
+                    let fast = run(cape_cin_core);
+                    assert_eq!(fast, run(cape_cin_core_reference), "{level} {huge} {parcel}");
+                    deep += (f64::from_bits(fast[0]) > 0.0) as usize;
+                }
+            }
+        }
+        assert!(deep > 0);
+        let stored = PARCEL_SCRATCH.with(|c| c.borrow().1.steps.capacity());
+        assert!(stored <= 2 * (MAX_STORED_DEPTH / 10.0) as usize, "{stored}");
+    }
 
     /// The grouped ascent, with and without AVX2, against `satlift` one level
     /// at a time.

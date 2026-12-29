@@ -32,7 +32,7 @@
 use std::sync::OnceLock;
 
 use super::thermo::{
-    cape_cin_core, dry_cin, first_level_at_or_above, lcltemp, moist_steps, moist_tv_many,
+    cape_cin_core, dry_cin, first_level_at_or_above, lcltemp, mixratio, moist_steps, moist_tv_many,
     parcel_base, satlift, virtual_temp, wobf, ParcelBase, ParcelView, SegmentCache, SubStep, RD,
     ROCP, ZEROCNK,
 };
@@ -93,20 +93,27 @@ struct Cell {
     x: f32,
 }
 
-/// Pressure 1000 hPa and more, where `satlift` returns `thetam` itself.
+/// Pressure 1000 hPa and more, where `satlift` returns `thetam` itself, or so
+/// little less that `(p / 1000)^ROCP` rounds to 1 (999.9999999999999 hPa),
+/// where it returns `thetam` but for rounding.
 const CELL_BELOW_1000: u32 = u32::MAX - 1;
-/// Outside the table.
+/// Outside the table: [`Adiabat::tv`] is NaN there. `f64::max` and `min` drop
+/// a NaN, so whatever makes a bound from one asks for it first and leaves the
+/// parcel to the exact ascent.
 const CELL_NONE: u32 = u32::MAX;
+
+/// No statement about CAPE and CIN.
+const UNBOUNDED: (f64, f64) = (f64::INFINITY, f64::NEG_INFINITY);
 
 #[inline]
 fn cell(p: f64, pwrp: f64) -> Cell {
     let x = (pwrp - TAB_PW0) * TAB_PW_PER_UNIT;
-    if p >= 1000.0 {
+    if p >= 1000.0 || x >= (TAB_NPW - 1) as f64 {
         Cell {
             i: CELL_BELOW_1000,
             x: 0.0,
         }
-    } else if x >= 0.0 && x < (TAB_NPW - 1) as f64 {
+    } else if x >= 0.0 {
         Cell {
             i: x as u32,
             x: (x - (x as u32) as f64) as f32,
@@ -282,6 +289,8 @@ struct Strip {
     tv_env: Vec<f64>,
     /// `RD * ln12`
     weight: Vec<f64>,
+    /// Every sub-step is in the table.
+    in_table: bool,
 }
 
 /// CAPE and CIN of one ascent from its sub-steps: the sums of
@@ -603,6 +612,7 @@ impl EffectiveColumnScratch {
             }
         }
         st.start.push(st.p.len() as u32);
+        st.in_table = st.cell.iter().all(|c| c.i != CELL_NONE);
         for node in &mut self.nodes[..self.nodes_used] {
             node.summed = false;
             node.mixed_with_next = false;
@@ -626,7 +636,8 @@ impl EffectiveColumnScratch {
             let tv_parc = if i < TAB_NPW - 1 {
                 row[i] as f64 + c.x as f64 * (row[i + 1] as f64 - row[i] as f64)
             } else {
-                // 1000 hPa or more; the strip ends below the table's top
+                // 1000 hPa or more: no strip with a sub-step outside the table
+                // is summed
                 virtual_temp(thetam, st.p[j], thetam)
             };
             st.weight[j] * (tv_parc - st.tv_env[j])
@@ -757,6 +768,9 @@ impl EffectiveColumnScratch {
             let node_top = (self.nodes[hi].top as usize).max(top);
             let in_table = (top + 1..=node_top).find(|&l| self.cell[l].i == CELL_NONE);
             self.want_strip(a1, in_table.map_or(node_top, |l| l - 1));
+            if !self.strip.in_table {
+                return Err(false);
+            }
             self.sum_node(lo, n);
             self.sum_node(hi, n + 1);
             self.sum_mixed(lo, hi);
@@ -808,6 +822,9 @@ impl EffectiveColumnScratch {
         let p = &self.lev.p;
         let err = margin(ad.thetam).table;
         let (below, above) = (ad.tv(p[a], self.cell[a]), ad.tv(p[a + 1], self.cell[a + 1]));
+        if below.is_nan() || above.is_nan() {
+            return UNBOUNDED;
+        }
         let mut warmest = below.max(above);
         if p[a] >= 1000.0 {
             warmest = warmest.max(virtual_temp(ad.thetam, 1000.0, ad.thetam));
@@ -840,8 +857,8 @@ impl EffectiveColumnScratch {
             ad.tv(l.p[a], self.cell[a])
         };
         let depth = l.lnp[a] - l.lnp[a + 1];
-        if depth > MAX_DEPTH {
-            return (f64::INFINITY, f64::NEG_INFINITY);
+        if warmest.is_nan() || depth > MAX_DEPTH {
+            return UNBOUNDED;
         }
         let bend = (l.t[a] - l.t[a + 1]).abs() * depth * (1.0 + depth) / 8.0;
         let moist = env_warm - l.t[a].max(l.t[a + 1]);
@@ -983,6 +1000,13 @@ impl EffectiveColumnScratch {
     }
 }
 
+/// Mixing ratio (g/kg) at a vapour pressure of a third of the pressure. That
+/// the environment's virtual temperature increases with its dewpoint and with
+/// height, as [`EffectiveColumnScratch::segment_env`] has it, fails where the
+/// vapour pressure comes near the pressure: the mixing ratio grows without
+/// limit and changes sign.
+const MAX_MIXRATIO: f64 = 621.97 / 2.0;
+
 /// Greatest `ln(p1 / p2)` of a layer for which `el_part` makes a statement.
 const MAX_DEPTH: f64 = 0.69;
 
@@ -993,17 +1017,21 @@ fn node_thetam(n: usize) -> f64 {
 
 /// The lowest level from which the column is regular up to its top: units as
 /// the bounds expect them (`cape_cin_core` converts Pa and K when it sees
-/// them), no missing value, and every level more than the 0.01 hPa above the
-/// last that the reference wants of a segment. In model output the lowest
-/// level can have a higher pressure than the surface, under a strong storm.
+/// them), no missing value, every level more than the 0.01 hPa above the last
+/// that the reference wants of a segment, and the vapour pressure at most a
+/// third of the pressure up to the next level ([`MAX_MIXRATIO`]). In model
+/// output the lowest level can have a higher pressure than the surface, under a
+/// strong storm.
 fn regular_from(p: &[f64], t: &[f64], td: &[f64]) -> usize {
     let regular = |i: usize| {
+        let above = if i + 1 == p.len() { p[i] } else { p[i + 1] };
         p[i] > 0.0
             && p[i] <= 2000.0
             && t[i] <= 150.0
             && t[i].is_finite()
             && td[i].is_finite()
-            && (i + 1 == p.len() || p[i + 1] < p[i] - 0.01)
+            && (i + 1 == p.len() || above < p[i] - 0.01)
+            && (0.0..=MAX_MIXRATIO).contains(&mixratio(above, td[i].min(t[i])))
     };
     (0..p.len())
         .rev()
@@ -1344,6 +1372,149 @@ mod tests {
             td.push(t[k] - depression);
         }
         (p, t, td)
+    }
+
+    /// The layer from the reference: every parcel lifted.
+    fn layer_by_reference(p: &[f64], t: &[f64], td: &[f64], h: &[f64]) -> Option<LayerScan> {
+        let mut layer: Option<LayerScan> = None;
+        for k in 0..p.len() - 1 {
+            let (cape, cin, _, _) = cape_cin_core_reference(
+                &p[k..],
+                &t[k..],
+                &td[k..],
+                &h[k..],
+                p[k],
+                t[k],
+                td[k],
+                "sb",
+                100.0,
+                300.0,
+                None,
+            );
+            if cape >= 100.0 && cin >= -250.0 {
+                let l = layer.get_or_insert(LayerScan {
+                    base: k,
+                    top: k,
+                    mu: k,
+                    mu_cape: 0.0,
+                    mu_el: None,
+                });
+                l.top = k;
+                if cape > l.mu_cape {
+                    (l.mu_cape, l.mu) = (cape, k);
+                }
+            } else if layer.is_some() {
+                break;
+            }
+        }
+        layer
+    }
+
+    /// The layer [`scan`] finds, after comparing it with the reference.
+    fn checked_scan(p: &[f64], t: &[f64], td: &[f64]) -> Option<LayerScan> {
+        let h: Vec<f64> = p.iter().map(|pk| 8000.0 * (p[0] / pk).ln()).collect();
+        let key = |l: &LayerScan| (l.base, l.top, l.mu, l.mu_cape.to_bits());
+        let mut ec = EffectiveColumnScratch::default();
+        let got = scan(&mut ec, p, t, td, &h, 100.0, -250.0);
+        assert_eq!(
+            got.as_ref().map(key),
+            layer_by_reference(p, t, td, &h).as_ref().map(key),
+            "{p:?} {t:?} {td:?}"
+        );
+        got
+    }
+
+    /// The highest pressures below 1000 hPa: `(p / 1000)^ROCP` rounds to 1.
+    #[test]
+    fn a_level_a_rounding_below_1000_hpa_is_in_the_table() {
+        let mut p = 1000.0_f64;
+        let mut rounded = 0;
+        for _ in 0..50 {
+            p = f64::from_bits(p.to_bits() - 1);
+            let c = cell(p, (p / 1000.0).powf(ROCP));
+            rounded += (c.i == CELL_BELOW_1000) as usize;
+            for thetam in [-40.0, 0.3, 27.9] {
+                let got = MoistTable::get().adiabat(thetam).unwrap().tv(p, c);
+                assert!((got - exact_tv(p, thetam)).abs() < margin(thetam).table);
+            }
+        }
+        assert!(rounded > 0);
+
+        let below = f64::from_bits(1000.0_f64.to_bits() - 1);
+        let layer = checked_scan(
+            &[
+                1018.32, below, 720.51, 630.0, 472.7, 331.9, 224.8, 148.0, 90.5, 43.2, 20.6, 9.8,
+            ],
+            &[
+                -19.96, -36.34, -42.89, -37.08, -49.15, -60.23, -91.75, -113.25, -115.70, -114.31,
+                -115.34, -112.87,
+            ],
+            &[
+                -26.73, -121.6, -121.6, -121.6, -121.6, -121.6, -122.1, -123.6, -125.2, -127.8,
+                -141.7, -112.87,
+            ],
+        );
+        assert_eq!(layer.map(|l| (l.base, l.top)), Some((0, 0)));
+
+        let mut rnd = random(7);
+        for _ in 0..3_000 {
+            let (mut p, t, td) = sounding(&mut rnd);
+            let k = 1 + (3.0 * rnd()) as usize;
+            let to_1000 = below / p[k];
+            p.iter_mut().for_each(|pk| *pk *= to_1000);
+            p[k] = below;
+            checked_scan(&p, &t, &td);
+        }
+    }
+
+    /// A sub-step or level outside the table leaves the parcel to the exact
+    /// ascent: tops from 30 hPa to 0.01 hPa.
+    #[test]
+    fn nothing_outside_the_table_becomes_a_bound() {
+        let mut rnd = random(8);
+        for _ in 0..3_000 {
+            let (mut p, t, td) = sounding(&mut rnd);
+            let n = p.len();
+            let squeeze = (30.0_f64 * 3.0e-4_f64.powf(rnd()) / p[n - 1]).ln() / n as f64;
+            for (k, pk) in p.iter_mut().enumerate() {
+                *pk *= (squeeze * (k + 1) as f64).exp();
+            }
+            checked_scan(&p, &t, &td);
+        }
+
+        let mut ec = EffectiveColumnScratch::default();
+        let (p, t, td) = ([5.0, 4.0, 3.0, 2.0], [-20.0; 4], [-60.0; 4]);
+        ec.load(&p, &t, &td);
+        let ad = MoistTable::get().adiabat(10.0).unwrap();
+        assert_eq!(ec.lcl_part(1, &ad), UNBOUNDED);
+        assert_eq!(ec.el_part(2, &ad), UNBOUNDED);
+    }
+
+    /// Vapour pressures near and above the pressure, which no atmosphere has.
+    #[test]
+    fn vapour_pressure_near_the_pressure() {
+        let layer = checked_scan(
+            &[1049.09, 433.71, 220.88, 196.08, 126.44],
+            &[-32.07, 29.34, 82.28, 71.86, 34.86],
+            &[-38.38, 27.77, 79.65, 66.75, 31.88],
+        );
+        assert!(layer.is_none());
+
+        let mut rnd = random(9);
+        for _ in 0..3_000 {
+            let (p, mut t, mut td) = sounding(&mut rnd);
+            let n = p.len();
+            for k in 0..n {
+                if rnd() < 0.3 {
+                    // the dewpoint at which the vapour pressure is a share of
+                    // the pressure (Magnus)
+                    let x = ((0.2 + rnd()) * p[k] / 6.112).ln();
+                    td[k] = 243.5 * x / (17.67 - x);
+                    t[k] = t[k].max(td[k] + 3.0 * rnd());
+                }
+            }
+            checked_scan(&p, &t, &td);
+        }
     }
 
     /// Every bound of every parcel of 3,000 soundings against the CAPE and CIN
