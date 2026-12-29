@@ -39,8 +39,9 @@ instead of 9.0 s. On two small 49-level files, one with an effective layer in
 82 % of its columns and one with none, `effective_inflow` takes 4.3x and 4.8x
 less CPU time than in `0.2.51`. All times are the variable alone, after its
 input fields were read; those of the large file are the better of two runs on a
-busy shared x86-64 machine with AVX2. Speed on processors without AVX2 and on
-ARM was not measured.
+busy shared x86-64 machine with AVX2. The times of `0.2.52` were taken before a
+last correction that makes `effective_inflow` about 3 % slower (four paired
+runs). Speed on processors without AVX2 and on ARM was not measured.
 
 What changed: the search for the layer used to lift a parcel from level after
 level to its equilibrium level. Now most parcels are settled by upper and lower
