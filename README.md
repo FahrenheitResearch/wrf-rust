@@ -5,17 +5,56 @@ Rust-powered WRF post-processing with Python bindings. 96 diagnostic variables, 
 ## Install
 
 ```bash
-python -m pip install --force-reinstall "wrf-rust==0.2.51"
+python -m pip install --force-reinstall "wrf-rust==0.2.52"
 ```
 
 Pre-built wheels for Python 3.10-3.14 on Linux, macOS, and Windows. No Rust toolchain, no system libraries, no conda required.
 
-`0.2.51` is the current release of the `0.2.x` compatibility line for
+`0.2.52` is the current release of the `0.2.x` compatibility line for
 applications built against `0.2.35` and later, including WRF-Runner. An
 unpinned `pip install -U wrf-rust` selects it; pinning the exact version as
 shown above keeps a plotting setup reproducible. The step from `0.2.39` to
 `0.2.50` is only a numbering choice: there are no `0.2.40` to `0.2.49`
 releases.
+
+## 0.2.52 Faster Effective Inflow Layer, Same Values
+
+Every value compared is bit-identical to `0.2.51`, and nothing changes in
+behaviour, arguments or defaults.
+
+Faster: the effective inflow layer, and with it `effective_cape`,
+`effective_srh`, `ebwd` and the effective-layer forms of STP and SCP. On one
+real wrfout file (360 x 360 columns, 64 levels, 333 m grid spacing, an
+effective layer in every column), wall time:
+
+| `effective_inflow` | `0.2.50` | `0.2.51` | `0.2.52` |
+| --- | --- | --- | --- |
+| 1 thread | 115.2 s | 38.4 s | 4.6 s |
+| 4 threads | 29.9 s | 13.3 s | 1.8 s |
+
+On the same file, one thread, `cape` for the surface-based, mixed-layer,
+most-unstable and mixed-layer 0-3 km parcels together takes 5.7 s of CPU time
+instead of 9.0 s. On two small 49-level files, one with an effective layer in
+82 % of its columns and one with none, `effective_inflow` takes 4.3x and 4.8x
+less CPU time than in `0.2.51`. All times are the variable alone, after its
+input fields were read; those of the large file are the better of two runs on a
+busy shared x86-64 machine with AVX2. Speed on processors without AVX2 and on
+ARM was not measured.
+
+What changed: the search for the layer used to lift a parcel from level after
+level to its equilibrium level. Now most parcels are settled by upper and lower
+bounds on their CAPE and CIN, and only a parcel the bounds cannot settle, and
+the most unstable one, is lifted. Every value returned still comes from the
+same full ascent as before.
+
+How identical was checked: 18 outputs (the effective layer and the fields that
+use it, and CAPE, CIN, LCL and LFC of the usual parcels) of four real wrfout
+files gave the same bytes as `0.2.51`, NaN included. The effective layer and
+CAPE/CIN/LCL/LFC were also compared column by column with the parcel code of
+`0.2.50` on all 299,385 columns of those files, 0 differences. The margins of
+the bounds are twice the largest error allowed in a dense sampling, which the
+tests repeat; they are not a formal proof. No floating-point sum behind a
+returned value is reordered and no fused multiply-add is used.
 
 ## 0.2.51 Faster Parcels, Reflectivity and Reads, Same Values
 
