@@ -30,8 +30,9 @@
 use std::sync::OnceLock;
 
 use super::thermo::{
-    cape_cin_core, dry_cin, first_level_at_or_above, lcltemp, moist_steps, moist_tv_many, parcel_base, satlift,
-    virtual_temp, wobf, ParcelBase, ParcelView, SegmentCache, SubStep, RD, ROCP, ZEROCNK,
+    cape_cin_core, dry_cin, first_level_at_or_above, lcltemp, moist_steps, moist_tv_many,
+    parcel_base, satlift, virtual_temp, wobf, ParcelBase, ParcelView, SegmentCache, SubStep, RD,
+    ROCP, ZEROCNK,
 };
 
 /// Virtual temperature (C) of the saturated parcel, `virtual_temp(t, p, t)`
@@ -76,7 +77,11 @@ fn margin(thetam: f64) -> Margin {
     } else {
         (0.04, 0.3, 0.1)
     };
-    Margin { table, node, concave }
+    Margin {
+        table,
+        node,
+        concave,
+    }
 }
 
 /// Where a pressure falls in the table's rows.
@@ -95,11 +100,20 @@ const CELL_NONE: u32 = u32::MAX;
 fn cell(p: f64, pwrp: f64) -> Cell {
     let x = (pwrp - TAB_PW0) * TAB_PW_PER_UNIT;
     if p >= 1000.0 {
-        Cell { i: CELL_BELOW_1000, x: 0.0 }
+        Cell {
+            i: CELL_BELOW_1000,
+            x: 0.0,
+        }
     } else if x >= 0.0 && x < (TAB_NPW - 1) as f64 {
-        Cell { i: x as u32, x: (x - (x as u32) as f64) as f32 }
+        Cell {
+            i: x as u32,
+            x: (x - (x as u32) as f64) as f32,
+        }
     } else {
-        Cell { i: CELL_NONE, x: 0.0 }
+        Cell {
+            i: CELL_NONE,
+            x: 0.0,
+        }
     }
 }
 
@@ -279,7 +293,13 @@ fn exact_sums(
     dry_cin: f64,
     cin_min: f64,
 ) -> (f64, f64) {
-    moist_tv_many(steps.len(), |j| (steps[j].p_mid, steps[j].pwrp), base.thetam, base.wtm, tv);
+    moist_tv_many(
+        steps.len(),
+        |j| (steps[j].p_mid, steps[j].pwrp),
+        base.thetam,
+        base.wtm,
+        tv,
+    );
     let mut cape = 0.0_f64;
     let mut cin = dry_cin;
     for (st, &tv_parc) in steps.iter().zip(tv.iter()) {
@@ -319,7 +339,13 @@ fn last_buoyant_level(
         // Level s, the level above it (for the crossing) and some below.
         let hi = (s + 1).min(n - 1);
         let lo = hi.saturating_sub(7).max(lowest);
-        moist_tv_many(hi + 1 - lo, |j| (v.p[lo + j], v.pwrp[lo + j]), base.thetam, base.wtm, tv);
+        moist_tv_many(
+            hi + 1 - lo,
+            |j| (v.p[lo + j], v.pwrp[lo + j]),
+            base.thetam,
+            base.wtm,
+            tv,
+        );
         let buoyancy = |s: usize| tv[s - lo] - v.tv_env[s];
         while s >= lo {
             let buoy_prev = buoyancy(s);
@@ -498,8 +524,8 @@ impl EffectiveColumnScratch {
         let touched = self.touched;
         for (c, l) in self.col.arrays().into_iter().zip(self.lev.arrays()) {
             c[k] = l[k];
-            for j in k + 1..=touched {
-                c[j] = l[j - 1];
+            if touched > k {
+                c[k + 1..=touched].copy_from_slice(&l[k..touched]);
             }
         }
         self.touched = k;
@@ -689,7 +715,11 @@ impl EffectiveColumnScratch {
         if a1 <= k || a1 >= m || top + 1 >= m || self.cell[top + 1].i == CELL_NONE {
             return Err(false);
         }
-        let slip = if a1 > start { RD * 100.0 * (0.03 / p[a1]) } else { 0.0 };
+        let slip = if a1 > start {
+            RD * 100.0 * (0.03 / p[a1])
+        } else {
+            0.0
+        };
 
         let Some(ad) = MoistTable::get().adiabat(base.thetam) else {
             return Err(false);
@@ -713,7 +743,12 @@ impl EffectiveColumnScratch {
         }
 
         // The segments `a1..sure` surely, `a1..top` at most.
-        let mut whole = Bounds { cape_lo: 0.0, cape_hi: 0.0, cin_lo: 0.0, cin_hi: 0.0 };
+        let mut whole = Bounds {
+            cape_lo: 0.0,
+            cape_hi: 0.0,
+            cin_lo: 0.0,
+            cin_hi: 0.0,
+        };
         if top > a1 {
             let hi = self.node(n + 1);
             let lo = self.node(n);
@@ -922,9 +957,19 @@ impl EffectiveColumnScratch {
             }
         }
 
-        let (cape, cin) =
-            exact_sums(&self.steps, &mut self.tv, &lifted.base, lifted.dry_cin, cin_min);
-        let b = Bounds { cape_lo: cape, cape_hi: cape, cin_lo: cin, cin_hi: cin };
+        let (cape, cin) = exact_sums(
+            &self.steps,
+            &mut self.tv,
+            &lifted.base,
+            lifted.dry_cin,
+            cin_min,
+        );
+        let b = Bounds {
+            cape_lo: cape,
+            cape_hi: cape,
+            cin_lo: cin,
+            cin_hi: cin,
+        };
         matches!(b.verdict(cape_min, cin_min), Verdict::In).then(|| settled(top, &b, Stage::Parcel))
     }
 
@@ -958,7 +1003,10 @@ fn regular_from(p: &[f64], t: &[f64], td: &[f64]) -> usize {
             && td[i].is_finite()
             && (i + 1 == p.len() || p[i + 1] < p[i] - 0.01)
     };
-    (0..p.len()).rev().find(|&i| !regular(i)).map_or(0, |i| i + 1)
+    (0..p.len())
+        .rev()
+        .find(|&i| !regular(i))
+        .map_or(0, |i| i + 1)
 }
 
 /// The effective inflow layer of a surface-first column (hPa, C): the first
@@ -987,10 +1035,21 @@ pub(crate) fn scan(
     ec.layer.clear();
     for k in 0..m.saturating_sub(1) {
         let parcel = if k >= regular {
-            ec.parcel(k - regular, cape_min, cin_min).map(|q| LayerParcel { k, ..q })
+            ec.parcel(k - regular, cape_min, cin_min)
+                .map(|q| LayerParcel { k, ..q })
         } else {
             let (cape, cin, _, _) = cape_cin_core(
-                &p[k..], &t[k..], &td[k..], &h[k..], p[k], t[k], td[k], "sb", 100.0, 300.0, None,
+                &p[k..],
+                &t[k..],
+                &td[k..],
+                &h[k..],
+                p[k],
+                t[k],
+                td[k],
+                "sb",
+                100.0,
+                300.0,
+                None,
             );
             (cape >= cape_min && cin >= cin_min).then_some(LayerParcel {
                 k,
@@ -1010,13 +1069,19 @@ pub(crate) fn scan(
 
     // The largest CAPE. No parcel whose upper bound is below another's lower
     // bound can hold it; tighten the bounds of those that can, highest first.
-    let mut best_lo = ec.layer.iter().fold(f64::NEG_INFINITY, |a, q| a.max(q.cape_lo));
+    let mut best_lo = ec
+        .layer
+        .iter()
+        .fold(f64::NEG_INFINITY, |a, q| a.max(q.cape_lo));
     while let Some(i) = (0..ec.layer.len())
         .filter(|&i| ec.layer[i].from == Stage::Column && ec.layer[i].cape_hi >= best_lo)
         .max_by(|&i, &j| ec.layer[i].cape_hi.total_cmp(&ec.layer[j].cape_hi))
     {
         let q = ec.layer[i];
-        if let Some(b) = ec.lift(q.k - regular, q.top, cin_min).and_then(|l| ec.own_bounds(&l)) {
+        if let Some(b) = ec
+            .lift(q.k - regular, q.top, cin_min)
+            .and_then(|l| ec.own_bounds(&l))
+        {
             ec.layer[i].cape_lo = b.cape_lo;
             ec.layer[i].cape_hi = b.cape_hi;
             best_lo = best_lo.max(b.cape_lo);
@@ -1038,7 +1103,9 @@ pub(crate) fn scan(
             (q.cape_lo, None)
         } else {
             let k = q.k - regular;
-            let lifted = ec.lift(k, q.top, cin_min).expect("a parcel of the layer is buoyant");
+            let lifted = ec
+                .lift(k, q.top, cin_min)
+                .expect("a parcel of the layer is buoyant");
             let (cape, _) =
                 exact_sums(&ec.steps, &mut ec.tv, &lifted.base, lifted.dry_cin, cin_min);
             (cape, el_of(ec, &lifted, k, &td[q.k..]))
@@ -1063,9 +1130,15 @@ pub(crate) fn scan(
 /// one above level `k` itself, and interpolates as `last_buoyant_level` does
 /// from the same buoyancies (it does not clamp the dewpoint, so a column in
 /// which the clamp acts is left to it, as is a parcel buoyant at the top).
-fn el_of(ec: &EffectiveColumnScratch, lifted: &Lifted, k: usize, td: &[f64]) -> Option<Option<f64>> {
+fn el_of(
+    ec: &EffectiveColumnScratch,
+    lifted: &Lifted,
+    k: usize,
+    td: &[f64],
+) -> Option<Option<f64>> {
     let profile_len = ec.col.p.len() - k;
-    if lifted.last_buoyant == profile_len - 1 || td.iter().zip(&ec.lev.t[k..]).any(|(td, t)| td > t) {
+    if lifted.last_buoyant == profile_len - 1 || td.iter().zip(&ec.lev.t[k..]).any(|(td, t)| td > t)
+    {
         return None;
     }
     let s = lifted.last_buoyant;
@@ -1115,7 +1188,10 @@ mod tests {
                 }
             }
             let thetam = TAB_TH0 + j as f64 / TAB_TH_PER_K;
-            assert!(worst < 0.5 * margin(thetam).table, "thetam {thetam}: {worst}");
+            assert!(
+                worst < 0.5 * margin(thetam).table,
+                "thetam {thetam}: {worst}"
+            );
         }
     }
 
@@ -1126,7 +1202,10 @@ mod tests {
             let row = table.row(j);
             assert!(row.windows(2).all(|w| w[0] < w[1]), "row {j}");
             if j > 0 {
-                assert!(row.iter().zip(table.row(j - 1)).all(|(a, b)| a > b), "row {j}");
+                assert!(
+                    row.iter().zip(table.row(j - 1)).all(|(a, b)| a > b),
+                    "row {j}"
+                );
             }
         }
         // Where the table is not used: 1000 hPa and more.
@@ -1135,7 +1214,9 @@ mod tests {
             let at_1000 = virtual_temp(thetam, 1000.0, thetam);
             for p in [1000.5, 1010.0, 1040.0, 1080.0] {
                 assert!(virtual_temp(thetam, p, thetam) <= at_1000);
-                assert!(virtual_temp(thetam, p, thetam) < virtual_temp(thetam + 0.25, p, thetam + 0.25));
+                assert!(
+                    virtual_temp(thetam, p, thetam) < virtual_temp(thetam + 0.25, p, thetam + 0.25)
+                );
             }
         }
     }
@@ -1146,11 +1227,15 @@ mod tests {
         let mut rnd = random(2);
         for n in 0..NODES - 1 {
             let (cooler, warmer) = (node_thetam(n), node_thetam(n + 1));
-            let (lo, hi) = (table.adiabat(cooler).unwrap(), table.row((n + 1) * NODE_ROWS));
+            let (lo, hi) = (
+                table.adiabat(cooler).unwrap(),
+                table.row((n + 1) * NODE_ROWS),
+            );
             let mut worst = 0.0_f64;
             for i in 0..4 * TAB_NPW {
                 let p = if i < 3 * TAB_NPW {
-                    let pwrp = TAB_PW0 + (1.0 - TAB_PW0) * (i as f64 + rnd()) / (3 * TAB_NPW) as f64;
+                    let pwrp =
+                        TAB_PW0 + (1.0 - TAB_PW0) * (i as f64 + rnd()) / (3 * TAB_NPW) as f64;
                     1000.0 * pwrp.powf(1.0 / ROCP)
                 } else {
                     1000.0 + 100.0 * rnd()
@@ -1160,17 +1245,26 @@ mod tests {
                 let c = cell(p, (p / 1000.0).powf(ROCP));
                 // both ends as `sum_node` has them
                 let (a, b) = if p >= 1000.0 {
-                    (virtual_temp(cooler, p, cooler), virtual_temp(warmer, p, warmer))
+                    (
+                        virtual_temp(cooler, p, cooler),
+                        virtual_temp(warmer, p, warmer),
+                    )
                 } else {
                     let k = c.i as usize;
                     if k >= TAB_NPW - 1 {
                         continue;
                     }
-                    (lo.tv(p, c), hi[k] as f64 + c.x as f64 * (hi[k + 1] as f64 - hi[k] as f64))
+                    (
+                        lo.tv(p, c),
+                        hi[k] as f64 + c.x as f64 * (hi[k + 1] as f64 - hi[k] as f64),
+                    )
                 };
                 worst = worst.max((a + y * (b - a) - exact_tv(p, thetam)).abs());
             }
-            assert!(worst < 0.5 * margin(warmer).node, "thetam {cooler}: {worst}");
+            assert!(
+                worst < 0.5 * margin(warmer).node,
+                "thetam {cooler}: {worst}"
+            );
         }
     }
 
@@ -1187,7 +1281,10 @@ mod tests {
             let p = above + part * (below - above);
             let line = part * exact_tv(below, thetam) + (1.0 - part) * exact_tv(above, thetam);
             let miss = line - exact_tv(p, thetam);
-            assert!(miss < 0.5 * margin(thetam).concave, "{thetam} {below} {above} {p}: {miss}");
+            assert!(
+                miss < 0.5 * margin(thetam).concave,
+                "{thetam} {below} {above} {p}: {miss}"
+            );
         }
     }
 
@@ -1205,7 +1302,10 @@ mod tests {
                     p.ln() / depth - part
                 })
                 .fold(0.0_f64, f64::max);
-            assert!(most > 0.0 && most <= depth * (1.0 + depth) / 8.0, "{depth}: {most}");
+            assert!(
+                most > 0.0 && most <= depth * (1.0 + depth) / 8.0,
+                "{depth}: {most}"
+            );
         }
     }
 
@@ -1234,7 +1334,11 @@ mod tests {
             };
             // dT = gradient * T * dlnp
             t.push(t[k - 1] - gradient * (t[k - 1] + ZEROCNK) * dlnp);
-            let depression = if rnd() < 0.2 { 0.0 } else { 30.0 * (1.0 - humid) * rnd() };
+            let depression = if rnd() < 0.2 {
+                0.0
+            } else {
+                30.0 * (1.0 - humid) * rnd()
+            };
             td.push(t[k] - depression);
         }
         (p, t, td)
@@ -1256,7 +1360,17 @@ mod tests {
             ec.load(&p, &t, &td);
             for k in 0..p.len() - 1 {
                 let (cape, cin, _, _) = cape_cin_core_reference(
-                    &p[k..], &t[k..], &td[k..], &h[k..], p[k], t[k], td[k], "sb", 100.0, 300.0, None,
+                    &p[k..],
+                    &t[k..],
+                    &td[k..],
+                    &h[k..],
+                    p[k],
+                    t[k],
+                    td[k],
+                    "sb",
+                    100.0,
+                    300.0,
+                    None,
                 );
                 let top = match ec.column_stage(k, f64::NEG_INFINITY) {
                     ColumnStage::Out => {
@@ -1282,7 +1396,10 @@ mod tests {
                     continue;
                 };
                 if let Some(b) = ec.own_bounds(&lifted) {
-                    assert!(b.cape_lo <= cape && cape <= b.cape_hi, "level {k}: {b:?} {cape}");
+                    assert!(
+                        b.cape_lo <= cape && cape <= b.cape_hi,
+                        "level {k}: {b:?} {cape}"
+                    );
                     assert!(b.cin_lo <= cin && cin <= b.cin_hi, "level {k}: {b:?} {cin}");
                     by_parcel += 1;
                 }
