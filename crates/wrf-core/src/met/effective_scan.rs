@@ -452,7 +452,10 @@ impl Chain {
             self.on_every.push(pk < lowest - 0.01);
             lowest = lowest.min(pk);
         }
-        self.straight = self.next[..m - 1].iter().enumerate().all(|(a, &b)| b == a + 1);
+        self.straight = self.next[..m - 1]
+            .iter()
+            .enumerate()
+            .all(|(a, &b)| b == a + 1);
     }
 
     /// The last level on the way from level `a` whose pressure is not below
@@ -870,7 +873,8 @@ impl EffectiveColumnScratch {
             self.sum_node(hi, n + 1);
             self.sum_mixed(lo, hi);
             let (lo, hi) = (&self.nodes[lo], &self.nodes[hi]);
-            let off = RD * margin(node_thetam(n + 1)).node * (self.lev.lnp[a1] - self.lev.lnp[most]);
+            let off =
+                RD * margin(node_thetam(n + 1)).node * (self.lev.lnp[a1] - self.lev.lnp[most]);
             let (from, to) = (a1 - self.strip.first, most - self.strip.first);
             let surely = surely - self.strip.first;
             let y = (base.thetam - node_thetam(n)) / (node_thetam(n + 1) - node_thetam(n));
@@ -1167,7 +1171,11 @@ fn node_thetam(n: usize) -> f64 {
 /// up to the next level ([`MAX_MIXRATIO`]).
 fn usable_from(p: &[f64], t: &[f64], td: &[f64]) -> usize {
     let usable = |i: usize| {
-        let lowest = if i + 1 == p.len() { p[i] } else { p[i].min(p[i + 1]) };
+        let lowest = if i + 1 == p.len() {
+            p[i]
+        } else {
+            p[i].min(p[i + 1])
+        };
         p[i] > 0.0
             && p[i] <= 2000.0
             && t[i] <= 150.0
@@ -1532,7 +1540,12 @@ mod tests {
             1 => {
                 for _ in 0..1 + (4.0 * rnd()) as usize {
                     let k = 1 + ((n - 1) as f64 * rnd()) as usize;
-                    p[k] = p[k - 1] + if rnd() < 0.3 { 0.0 } else { 0.04 * (rnd() - 0.5) };
+                    p[k] = p[k - 1]
+                        + if rnd() < 0.3 {
+                            0.0
+                        } else {
+                            0.04 * (rnd() - 0.5)
+                        };
                 }
             }
             2 => p[0] = p[1] * (1.0 - 0.02 * rnd()),
@@ -1748,13 +1761,37 @@ mod tests {
             let (mut p, t, td) = sounding(&mut rnd);
             let h: Vec<f64> = p.iter().map(|pk| 8000.0 * (p[0] / pk).ln()).collect();
             fold(&mut p, i % 5, &mut rnd);
-            for (parcel, top) in [("sb", None), ("ml", None), ("mu", None), ("ml", Some(3000.0))] {
+            for (parcel, top) in [
+                ("sb", None),
+                ("ml", None),
+                ("mu", None),
+                ("ml", Some(3000.0)),
+            ] {
                 let run = |f: fn(
-                    &[f64], &[f64], &[f64], &[f64], f64, f64, f64, &str, f64, f64, Option<f64>,
+                    &[f64],
+                    &[f64],
+                    &[f64],
+                    &[f64],
+                    f64,
+                    f64,
+                    f64,
+                    &str,
+                    f64,
+                    f64,
+                    Option<f64>,
                 ) -> (f64, f64, f64, f64)| {
                     let v = f(
-                        &p[1..], &t[1..], &td[1..], &h[1..], p[0], t[0], td[0], parcel, 100.0,
-                        300.0, top,
+                        &p[1..],
+                        &t[1..],
+                        &td[1..],
+                        &h[1..],
+                        p[0],
+                        t[0],
+                        td[0],
+                        parcel,
+                        100.0,
+                        300.0,
+                        top,
                     );
                     [v.0, v.1, v.2, v.3].map(f64::to_bits)
                 };
