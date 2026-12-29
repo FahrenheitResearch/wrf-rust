@@ -14,7 +14,7 @@
 //!    adiabat `thetam`, and increases with it. CAPE and CIN summed once per
 //!    column along a few fixed adiabats ([`Node`]) therefore enclose those of
 //!    every parcel in between.
-//! 2. **Parcel bounds** ([`MoistTable::bounds`]). The parcel's own sums over
+//! 2. **Parcel bounds** ([`Adiabat::bounds`]). The parcel's own sums over
 //!    its own sub-steps, with the parcel temperature from the table: within a
 //!    few J/kg. For the parcels that may hold the largest CAPE, and for those
 //!    column bounds do not settle.
@@ -23,9 +23,11 @@
 //!
 //! Every value that leaves this module comes from an exact ascent.
 //!
-//! What the bounds rest on, for [`MoistTable`] and each checked by a test:
-//! the table's error is below [`Margin::table`] everywhere in its range, and its
-//! values increase with `thetam` and with pressure.
+//! What the bounds rest on, each checked by a test of this module: the table is
+//! within [`Margin::table`] of `satlift` and increases with `thetam` and with
+//! pressure; between two nodes a parcel is within [`Margin::node`] of a
+//! straight line in `thetam`; between two levels it is at most
+//! [`Margin::concave`] below a straight line in pressure.
 
 use std::sync::OnceLock;
 
@@ -676,9 +678,9 @@ impl EffectiveColumnScratch {
     /// buoyancy may be positive.
     ///
     /// Whole segments. With `y` the parcel's place between the nodes, its
-    /// energy in a sub-step is `e = (1 - y) e0 + y e1`, off by at most `weight *
-    /// Margin::node`. If `e0` and `e1` have the same sign, the positive part of `e`
-    /// is the same mean of their positive parts. If not (`e0 < 0 < e1`, as
+    /// energy in a sub-step is `e = (1 - y) e0 + y e1`, off by at most
+    /// `weight * Margin::node`. If `e0` and `e1` have the same sign, the positive
+    /// part of `e` is the same mean of their positive parts. If not (`e0 < 0 < e1`, as
     /// energy increases with `thetam`), that mean, `y e1`, exceeds it by
     /// `min(y e1, (1 - y) |e0|)`, which is not negative and at most `min(e1,
     /// |e0|)`: `Node::mixed`. The negative part is `e` less the positive one,

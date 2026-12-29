@@ -1496,3 +1496,38 @@ pub fn el(p_profile: &[f64], t_profile: &[f64], td_profile: &[f64]) -> Option<(f
 
     last_el
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The grouped ascent, with and without AVX2, against `satlift` one level
+    /// at a time.
+    #[test]
+    fn moist_tv_many_matches_satlift_bit_for_bit() {
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for i in 0..=400 {
+            let thetam = if i == 400 { f64::NAN } else { -95.0 + 0.4 * i as f64 };
+            // 1 to 17 levels: full and partial groups, some at 1000 hPa and more
+            for count in 1..=17 {
+                let p: Vec<f64> = (0..count)
+                    .map(|j| 1060.0 * (-0.31 * j as f64 - 0.001 * i as f64).exp())
+                    .collect();
+                let pwrp: Vec<f64> = p.iter().map(|p| (p / 1000.0).powf(ROCP)).collect();
+                let single: Vec<f64> = p
+                    .iter()
+                    .map(|&p| {
+                        let t = satlift(p, thetam);
+                        virtual_temp(t, p, t)
+                    })
+                    .collect();
+                let (get, wtm) = (|j: usize| (p[j], pwrp[j]), wobf(thetam));
+                let mut out = Vec::new();
+                moist_tv_many(count, get, thetam, wtm, &mut out);
+                assert_eq!(bits(&out), bits(&single), "thetam {thetam}, {count} levels");
+                moist_tv_groups::<4, _>(count, get, thetam, wtm, &mut out);
+                assert_eq!(bits(&out), bits(&single), "thetam {thetam}, {count} levels");
+            }
+        }
+    }
+}
