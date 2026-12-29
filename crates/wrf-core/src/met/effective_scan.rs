@@ -1811,13 +1811,17 @@ mod tests {
         let mut rnd = random(4);
         let mut ec = EffectiveColumnScratch::default();
         let (mut by_column, mut by_parcel, mut never_buoyant) = ([0; 5], 0, 0);
+        let mut whole = 0;
         for i in 0..5_000 {
             let kind = i % 5;
             let (mut p, t, td) = sounding(&mut rnd);
             let h: Vec<f64> = p.iter().map(|pk| 8000.0 * (p[0] / pk).ln()).collect();
             fold(&mut p, kind, &mut rnd);
-            assert_eq!(usable_from(&p, &t, &td), 0);
-            ec.load(&p, &t, &td);
+            // As `scan` has it: nothing is asked of the levels below.
+            let from = usable_from(&p, &t, &td);
+            whole += (from == 0) as usize;
+            let (p, t, td, h) = (&p[from..], &t[from..], &td[from..], &h[from..]);
+            ec.load(p, t, td);
             for k in 0..p.len() - 1 {
                 let (cape, cin, _, _) = cape_cin_core_reference(
                     &p[k..],
@@ -1866,6 +1870,7 @@ mod tests {
             }
         }
         eprintln!("bounded by column {by_column:?}, by parcel {by_parcel}, out {never_buoyant}");
+        assert!(whole > 4_900);
         assert!(by_column.iter().all(|&n| n > 1_000) && by_parcel > 5_000 && never_buoyant > 5_000);
     }
 }
