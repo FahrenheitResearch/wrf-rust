@@ -348,7 +348,7 @@ thread_local! {
 /// Buffers for one parcel ascent: the profile exactly as `cape_cin_core` sees it
 /// after unit standardisation and surface prepending, plus per-level tables.
 #[derive(Default)]
-pub(crate) struct ParcelScratch {
+struct ParcelScratch {
     p: Vec<f64>,
     t: Vec<f64>,
     td: Vec<f64>,
@@ -364,6 +364,18 @@ pub(crate) struct ParcelScratch {
 }
 
 impl ParcelScratch {
+    fn view(&self) -> ParcelView<'_> {
+        ParcelView {
+            p: &self.p,
+            t: &self.t,
+            td: &self.td,
+            lnp: &self.lnp,
+            pwrp: &self.pwrp,
+            tv_env: &self.tv_env,
+            mono: self.mono,
+        }
+    }
+
     fn clear(&mut self) {
         self.p.clear();
         self.t.clear();
@@ -459,7 +471,7 @@ fn cape_cin_core_scratch(
         _ => (psfc_val, t2m_val, td2m_val), // "sb" default
     };
 
-    parcel_ascent(sc, bufs, p_start, t_start, td_start, top_m, None, f64::NEG_INFINITY)
+    parcel_ascent(sc, bufs, p_start, t_start, td_start, top_m)
 }
 
 /// `satlift` with `(p / 1000)^ROCP` and `wobf(thetam)` supplied by the caller.
@@ -488,16 +500,32 @@ fn satlift_pw(p: f64, pwrp: f64, thetam: f64, wobf_thetam: f64) -> f64 {
     t1 - e1 * rate
 }
 
-/// [`get_env_at_pres`] on the scratch profile. When the profile is
+/// The profile one parcel ascent works on, surface first, with its tables.
+#[derive(Clone, Copy)]
+pub(super) struct ParcelView<'a> {
+    pub p: &'a [f64],
+    pub t: &'a [f64],
+    pub td: &'a [f64],
+    /// `p[i].ln()`
+    pub lnp: &'a [f64],
+    /// `(p[i] / 1000.0).powf(ROCP)`
+    pub pwrp: &'a [f64],
+    /// `virtual_temp(t[i], p[i], td[i])`
+    pub tv_env: &'a [f64],
+    /// `p` is non-increasing with no NaN (cursor bracket search is exact).
+    pub mono: bool,
+}
+
+/// [`get_env_at_pres`] on the parcel's profile. When the profile is
 /// non-increasing without NaN, the search starts at `cur` if no earlier bracket
 /// can hold `x` (x < p[cur]), which finds the same first bracket; the logs of
 /// the model levels come from the table (same values).
 #[inline]
-fn env_at(sc: &ParcelScratch, x: f64, cur: &mut usize) -> (f64, f64) {
-    if !sc.mono {
-        return get_env_at_pres(x, &sc.p, &sc.t, &sc.td);
+fn env_at(v: &ParcelView, x: f64, cur: &mut usize) -> (f64, f64) {
+    if !v.mono {
+        return get_env_at_pres(x, v.p, v.t, v.td);
     }
-    let p = &sc.p;
+    let p = v.p;
     let n = p.len();
     let mut i = *cur;
     if !(i < n && x < p[i]) {
@@ -507,21 +535,24 @@ fn env_at(sc: &ParcelScratch, x: f64, cur: &mut usize) -> (f64, f64) {
         if p[i] >= x && x >= p[i + 1] {
             *cur = i;
             let log_p = x.ln();
-            let t_interp = interp_linear(log_p, sc.lnp[i], sc.lnp[i + 1], sc.t[i], sc.t[i + 1]);
-            let td_interp = interp_linear(log_p, sc.lnp[i], sc.lnp[i + 1], sc.td[i], sc.td[i + 1]);
+            let t_interp = interp_linear(log_p, v.lnp[i], v.lnp[i + 1], v.t[i], v.t[i + 1]);
+            let td_interp = interp_linear(log_p, v.lnp[i], v.lnp[i + 1], v.td[i], v.td[i + 1]);
             return (t_interp, td_interp);
         }
         i += 1;
     }
-    (sc.t[n - 1], sc.td[n - 1])
+    (v.t[n - 1], v.td[n - 1])
 }
 
+/// One sub-step of a moist ascent: everything but the parcel temperature.
 #[derive(Clone, Copy)]
-struct SubStep {
-    p_mid: f64,
-    pwrp: f64,
-    tv_env: f64,
-    ln12: f64,
+pub(super) struct SubStep {
+    pub p_mid: f64,
+    /// `(p_mid / 1000)^ROCP`
+    pub pwrp: f64,
+    pub tv_env: f64,
+    /// `ln(p1 / p2)`
+    pub ln12: f64,
 }
 
 /// Interior moist sub-steps shared by every parcel of one column: a segment that
@@ -529,7 +560,7 @@ struct SubStep {
 /// the parcel's EL) has the same sub-step pressures, environment and log ratios
 /// whatever the parcel. Keyed by the absolute level index.
 #[derive(Default)]
-pub(crate) struct SegmentCache {
+pub(super) struct SegmentCache {
     filled: Vec<bool>,
     start: Vec<usize>,
     len: Vec<usize>,
@@ -537,7 +568,7 @@ pub(crate) struct SegmentCache {
 }
 
 impl SegmentCache {
-    pub(crate) fn reset(&mut self, levels: usize) {
+    pub(super) fn reset(&mut self, levels: usize) {
         self.filled.clear();
         self.filled.resize(levels, false);
         self.start.clear();
@@ -548,71 +579,186 @@ impl SegmentCache {
     }
 }
 
-/// Levels evaluated per step of [`last_positive_el`] (two lane groups).
-const TOP_DOWN_BLOCK: usize = 2 * LANES;
+/// What a parcel's start fixes: its LCL and its moist adiabat.
+#[derive(Clone, Copy)]
+pub(super) struct ParcelBase {
+    pub p_lcl: f64,
+    /// Constant of the moist ascent, the second argument of [`satlift`].
+    pub thetam: f64,
+    /// `wobf(thetam)`
+    pub wtm: f64,
+}
 
-/// Pass 1 of the reference reduced to what pass 2 reads, scanning down from
-/// the top level: `None` when no level from `start_idx` up is buoyant (then
-/// the reference returns `(0, 0, h_lcl, NaN)`), else the `el_p` the
-/// reference's bottom-up loop ends with. Buoyancy at level `i` is
-/// `virtual_temp(t, p_i, t) - tv_env_i` with `t = satlift(p_i, thetam)`, as in
-/// the bottom-up loop; `b > 0.0` is the same test (false for NaN).
-fn last_positive_el(
-    sc: &ParcelScratch,
-    bufs: &mut AscentBufs,
+#[inline]
+pub(super) fn parcel_base(p_start: f64, t_start: f64, td_start: f64) -> ParcelBase {
+    let (p_lcl, t_lcl) = drylift(p_start, t_start, td_start);
+    let theta_start_k = (t_lcl + ZEROCNK) * ((1000.0 / p_lcl).powf(ROCP));
+    let theta_start_c = theta_start_k - ZEROCNK;
+    let thetam = theta_start_c - wobf(theta_start_c) + wobf(t_lcl);
+    ParcelBase {
+        p_lcl,
+        thetam,
+        wtm: wobf(thetam),
+    }
+}
+
+/// First level at or above the LCL, 0 if there is none.
+#[inline]
+pub(super) fn first_level_at_or_above(p_prof: &[f64], p_lcl: f64) -> usize {
+    p_prof.iter().position(|&p| p <= p_lcl).unwrap_or(0)
+}
+
+/// CIN of the dry ascent from the parcel's start to its LCL, and the cursor of
+/// [`env_at`] after it.
+pub(super) fn dry_cin(
+    v: &ParcelView,
+    p_start: f64,
+    t_start: f64,
+    td_start: f64,
+    p_lcl: f64,
     start_idx: usize,
-    thetam: f64,
-    wtm: f64,
-) -> Option<f64> {
-    let p = &sc.p;
-    let n = p.len();
-    // b[i - start_idx] for the levels computed so far (all above `hi`)
-    bufs.b.clear();
-    bufs.b.resize(n - start_idx, f64::NAN);
-    let mut hi = n;
-    while hi > start_idx {
-        let lo = hi.saturating_sub(TOP_DOWN_BLOCK).max(start_idx);
-        satlift_many(hi - lo, |j| (p[lo + j], sc.pwrp[lo + j]), thetam, wtm, &mut bufs.tp);
-        for j in 0..hi - lo {
-            let i = lo + j;
-            let t_parc = bufs.tp[j];
-            let tv_parc = virtual_temp(t_parc, p[i], t_parc);
-            bufs.b[i - start_idx] = tv_parc - sc.tv_env[i];
+) -> (f64, usize) {
+    let p_prof = v.p;
+    let n = p_prof.len();
+    let mut cin = 0.0_f64;
+    let mut cur = 0usize;
+    let mut curr_dry_p = p_start;
+    let mut dry_idx = start_idx;
+    let dry_theta_start_k = (t_start + ZEROCNK) * ((1000.0 / p_start).powf(ROCP));
+    let dry_parcel_mixratio = mixratio(p_start, td_start);
+
+    while curr_dry_p > p_lcl {
+        let mut next_p = -1.0_f64;
+        let mut temp_idx = dry_idx;
+        while temp_idx < n {
+            if p_prof[temp_idx] < curr_dry_p - 0.01 {
+                next_p = p_prof[temp_idx];
+                dry_idx = temp_idx;
+                break;
+            }
+            temp_idx += 1;
         }
-        for i in (lo..hi).rev() {
-            let buoy_prev = bufs.b[i - start_idx];
-            if buoy_prev > 0.0 {
-                if i == n - 1 {
-                    return Some(p[n - 1]);
+
+        let target_dry_p = if next_p == -1.0 || next_p < p_lcl {
+            p_lcl
+        } else {
+            next_p
+        };
+
+        let p1 = curr_dry_p;
+        let p2 = target_dry_p;
+        let p_mid = (p1 + p2) / 2.0;
+
+        let (t_env, td_env) = env_at(v, p_mid, &mut cur);
+        let tv_env = virtual_temp(t_env, p_mid, td_env);
+
+        let t_parc_k = dry_theta_start_k * ((p_mid / 1000.0).powf(ROCP));
+        let t_parc = t_parc_k - ZEROCNK;
+        let tv_parc = (t_parc + ZEROCNK) * (1.0 + 0.61 * (dry_parcel_mixratio / 1000.0)) - ZEROCNK;
+
+        let val = RD * (tv_parc - tv_env) * (p1 / p2).ln();
+
+        if val < 0.0 {
+            cin += val;
+        }
+
+        curr_dry_p = target_dry_p;
+    }
+    (cin, cur)
+}
+
+/// The sub-steps of the moist ascent from the LCL to `p_top_limit`, in the
+/// order of the reference: pressures, environment and log ratios. `cache =
+/// Some((cache, k))`: the profile is `[level k] ++ levels k..` of a strictly
+/// decreasing column, so index `s >= 1` is absolute level `k + s - 1`, and
+/// interior segments come from the column's cache.
+pub(super) fn moist_steps(
+    v: &ParcelView,
+    p_lcl: f64,
+    p_top_limit: f64,
+    cur: &mut usize,
+    mut cache: Option<(&mut SegmentCache, usize)>,
+    steps: &mut Vec<SubStep>,
+) {
+    let p_prof = v.p;
+    let n = p_prof.len();
+    let mut curr_p = p_lcl;
+    let mut idx = 0;
+    while idx < n && p_prof[idx] > p_lcl {
+        idx += 1;
+    }
+    // Index whose pressure curr_p is (after an unclamped segment).
+    let mut curr_level: Option<usize> = None;
+    steps.clear();
+
+    while curr_p > p_top_limit {
+        let mut next_model_p = -1.0_f64;
+        let mut temp_idx = idx;
+        while temp_idx < n {
+            if p_prof[temp_idx] < curr_p - 0.01 {
+                next_model_p = p_prof[temp_idx];
+                idx = temp_idx;
+                break;
+            }
+            temp_idx += 1;
+        }
+
+        let clamped = next_model_p == -1.0 || next_model_p < p_top_limit;
+        let target_p = if clamped { p_top_limit } else { next_model_p };
+
+        if let (false, Some(s), Some((seg, k))) = (clamped, curr_level, cache.as_mut()) {
+            if s >= 1 {
+                let a = *k + s - 1;
+                if !seg.filled[a] {
+                    seg.start[a] = seg.steps.len();
+                    segment_steps(v, curr_p, target_p, &mut 0, &mut seg.steps);
+                    seg.len[a] = seg.steps.len() - seg.start[a];
+                    seg.filled[a] = true;
                 }
-                // the exit from the last positive run, as the bottom-up loop
-                // computes it at level i + 1 (computed in this or the block
-                // above)
-                let p_prev = p[i];
-                let p_curr = p[i + 1];
-                let buoyancy = bufs.b[i + 1 - start_idx];
-                return Some(if buoyancy != buoy_prev {
-                    let frac = (0.0 - buoy_prev) / (buoyancy - buoy_prev);
-                    p_prev + frac * (p_curr - p_prev)
-                } else {
-                    p_curr
-                });
+                steps.extend_from_slice(&seg.steps[seg.start[a]..][..seg.len[a]]);
+                curr_p = target_p;
+                curr_level = Some(idx);
+                continue;
             }
         }
-        hi = lo;
+
+        segment_steps(v, curr_p, target_p, cur, steps);
+        curr_p = target_p;
+        curr_level = if clamped { None } else { Some(idx) };
     }
-    None
+}
+
+/// Sub-steps of at most about 10 hPa from `curr_p` to `target_p`.
+fn segment_steps(
+    v: &ParcelView,
+    curr_p: f64,
+    target_p: f64,
+    cur: &mut usize,
+    steps: &mut Vec<SubStep>,
+) {
+    let dp_total = curr_p - target_p;
+    let n_steps = if dp_total > 10.0 {
+        (dp_total / 10.0) as usize + 1
+    } else {
+        1
+    };
+    let step_size = dp_total / n_steps as f64;
+    for kk in 0..n_steps {
+        let p1 = curr_p - kk as f64 * step_size;
+        let p2 = curr_p - (kk + 1) as f64 * step_size;
+        let p_mid = (p1 + p2) / 2.0;
+        let (t_env, td_env) = env_at(v, p_mid, cur);
+        steps.push(SubStep {
+            p_mid,
+            pwrp: (p_mid / 1000.0_f64).powf(ROCP),
+            tv_env: virtual_temp(t_env, p_mid, td_env),
+            ln12: (p1 / p2).ln(),
+        });
+    }
 }
 
 /// Passes 1 and 2 of `cape_cin_core_reference` after parcel selection, on the
-/// scratch profile. `cache = Some((cache, k))`: the scratch profile is
-/// `[level k] ++ levels k..` of a strictly decreasing column, so scratch index
-/// `s >= 1` is absolute level `k + s - 1`. `cin_floor`: return as soon as the
-/// running CIN is below it (CIN never increases, so a caller that only asks
-/// `cin >= cin_floor` gets the same answer). With `cache = Some(..)` (the
-/// effective-inflow scan, which reads only CAPE and CIN) the returned LFC
-/// height is NaN: pass 1 then skips the levels below the last buoyant one.
-#[allow(clippy::too_many_arguments)]
+/// scratch profile.
 fn parcel_ascent(
     sc: &ParcelScratch,
     bufs: &mut AscentBufs,
@@ -620,103 +766,17 @@ fn parcel_ascent(
     t_start: f64,
     td_start: f64,
     top_m: Option<f64>,
-    mut cache: Option<(&mut SegmentCache, usize)>,
-    cin_floor: f64,
 ) -> (f64, f64, f64, f64) {
-    let p_prof = &sc.p;
+    let v = sc.view();
+    let p_prof = v.p;
     let height_agl = &sc.h;
     let n = p_prof.len();
 
     // --- 2. Find LCL (Analytic) ---
-    let (p_lcl, t_lcl) = drylift(p_start, t_start, td_start);
+    let ParcelBase { p_lcl, thetam, wtm } = parcel_base(p_start, t_start, td_start);
     let h_lcl = get_height_at_pres(p_lcl, p_prof, height_agl);
+    let start_idx = first_level_at_or_above(p_prof, p_lcl);
 
-    let theta_start_k = (t_lcl + ZEROCNK) * ((1000.0 / p_lcl).powf(ROCP));
-    let theta_start_c = theta_start_k - ZEROCNK;
-    let thetam = theta_start_c - wobf(theta_start_c) + wobf(t_lcl);
-    let wtm = wobf(thetam);
-
-    // --- PASS 1 ---
-    let mut start_idx = 0;
-    for i in 0..n {
-        if p_prof[i] <= p_lcl {
-            start_idx = i;
-            break;
-        }
-    }
-
-    // --- Dry CIN, surface (p_start) to LCL ---
-    // Computed before pass 1 (it depends on nothing pass 1 finds; the values
-    // and the order of the additions into the CIN are those of the reference,
-    // where this sum comes first too). When it is already below `cin_floor`
-    // the parcel's answer is known and pass 1 is skipped.
-    let mut dry_cin = 0.0_f64;
-    let mut cur_after_dry = 0usize;
-    {
-        let cur = &mut cur_after_dry;
-        let mut curr_dry_p = p_start;
-        let mut dry_idx = start_idx;
-        let dry_theta_start_k = (t_start + ZEROCNK) * ((1000.0 / p_start).powf(ROCP));
-        let dry_parcel_mixratio = mixratio(p_start, td_start);
-
-        while curr_dry_p > p_lcl {
-            let mut next_p = -1.0_f64;
-            let mut temp_idx = dry_idx;
-            while temp_idx < n {
-                if p_prof[temp_idx] < curr_dry_p - 0.01 {
-                    next_p = p_prof[temp_idx];
-                    dry_idx = temp_idx;
-                    break;
-                }
-                temp_idx += 1;
-            }
-
-            let target_dry_p = if next_p == -1.0 || next_p < p_lcl {
-                p_lcl
-            } else {
-                next_p
-            };
-
-            let p1 = curr_dry_p;
-            let p2 = target_dry_p;
-            let p_mid = (p1 + p2) / 2.0;
-
-            let (t_env, td_env) = env_at(sc, p_mid, cur);
-            let tv_env = virtual_temp(t_env, p_mid, td_env);
-
-            let t_parc_k = dry_theta_start_k * ((p_mid / 1000.0).powf(ROCP));
-            let t_parc = t_parc_k - ZEROCNK;
-            let tv_parc =
-                (t_parc + ZEROCNK) * (1.0 + 0.61 * (dry_parcel_mixratio / 1000.0)) - ZEROCNK;
-
-            let val = RD * (tv_parc - tv_env) * (p1 / p2).ln();
-
-            if val < 0.0 {
-                dry_cin += val;
-                if dry_cin < cin_floor {
-                    return (0.0, dry_cin, h_lcl, f64::NAN);
-                }
-            }
-
-            curr_dry_p = target_dry_p;
-        }
-    }
-
-    let (el_p, h_lfc) = if cache.is_some() {
-        // Effective-inflow scan: its caller never reads h_lfc, so pass 1 only
-        // has to give what pass 2 reads: whether any level is buoyant and
-        // el_p. In the bottom-up loop below, el_p ends as set by the LAST
-        // positive run: p[n-1] if that run reaches the top level, else the
-        // crossing between its highest level i and i + 1, interpolated from
-        // b[i] and b[i + 1]. Scanning down from the top, the first level found
-        // with b > 0 is that i; the levels below it are not needed. Each
-        // buoyancy is the same per-level expression as below (satlift lanes
-        // do each level's scalar arithmetic, whatever the grouping).
-        match last_positive_el(sc, bufs, start_idx, thetam, wtm) {
-            Some(el) => (el, f64::NAN),
-            None => return (0.0, 0.0, h_lcl, f64::NAN),
-        }
-    } else {
     // --- PASS 1: buoyancy at every level from start_idx up (the reference
     // computes every one of them too), several levels at a time ---
     let mut el_p = p_lcl;
@@ -798,8 +858,7 @@ fn parcel_ascent(
     if lfc_p.is_nan() || lfc_p > p_lcl {
         lfc_p = p_lcl;
     }
-    (el_p, get_height_at_pres(lfc_p, p_prof, height_agl))
-    };
+    let h_lfc = get_height_at_pres(lfc_p, p_prof, height_agl);
 
     // --- PASS 2 ---
     let mut p_top_limit = el_p;
@@ -817,100 +876,12 @@ fn parcel_ascent(
         }
     }
 
+    // Dry CIN from the surface to the LCL, then the moist ascent from the LCL
+    // to the top limit: first its sub-steps, then the parcel temperatures
+    // several at a time, then the sums in order.
+    let (mut total_cin, mut cur) = dry_cin(&v, p_start, t_start, td_start, p_lcl, start_idx);
     let mut total_cape = 0.0_f64;
-    let mut total_cin = dry_cin;
-    let mut cur = cur_after_dry;
-
-    // --- Moist, LCL to EL ---
-    // First the sub-steps of every segment, in the reference's order (pressures,
-    // environment and log ratios; interior segments from the column cache),
-    // then the parcel temperatures several at a time, then the sums in order.
-    let mut curr_p = p_lcl;
-    let mut idx = 0;
-    while idx < n && p_prof[idx] > p_lcl {
-        idx += 1;
-    }
-    // Scratch index whose pressure curr_p is (after an unclamped segment).
-    let mut curr_level: Option<usize> = None;
-    bufs.steps.clear();
-
-    while curr_p > p_top_limit {
-        let mut next_model_p = -1.0_f64;
-        let mut temp_idx = idx;
-        while temp_idx < n {
-            if p_prof[temp_idx] < curr_p - 0.01 {
-                next_model_p = p_prof[temp_idx];
-                idx = temp_idx;
-                break;
-            }
-            temp_idx += 1;
-        }
-
-        let clamped = next_model_p == -1.0 || next_model_p < p_top_limit;
-        let target_p = if clamped { p_top_limit } else { next_model_p };
-
-        if let (false, Some(s), Some((seg, k))) = (clamped, curr_level, cache.as_mut()) {
-            if s >= 1 {
-                let a = *k + s - 1;
-                if !seg.filled[a] {
-                    let begin = seg.steps.len();
-                    let dp_total = curr_p - target_p;
-                    let n_steps = if dp_total > 10.0 {
-                        (dp_total / 10.0) as usize + 1
-                    } else {
-                        1
-                    };
-                    let step_size = dp_total / n_steps as f64;
-                    let mut c2 = 0usize;
-                    for kk in 0..n_steps {
-                        let p1 = curr_p - kk as f64 * step_size;
-                        let p2 = curr_p - (kk + 1) as f64 * step_size;
-                        let p_mid = (p1 + p2) / 2.0;
-                        let (t_env, td_env) = env_at(sc, p_mid, &mut c2);
-                        seg.steps.push(SubStep {
-                            p_mid,
-                            pwrp: (p_mid / 1000.0_f64).powf(ROCP),
-                            tv_env: virtual_temp(t_env, p_mid, td_env),
-                            ln12: (p1 / p2).ln(),
-                        });
-                    }
-                    seg.start[a] = begin;
-                    seg.len[a] = n_steps;
-                    seg.filled[a] = true;
-                }
-                let (b, l) = (seg.start[a], seg.len[a]);
-                bufs.steps.extend_from_slice(&seg.steps[b..b + l]);
-                curr_p = target_p;
-                curr_level = Some(idx);
-                continue;
-            }
-        }
-
-        let dp_total = curr_p - target_p;
-        let n_steps = if dp_total > 10.0 {
-            (dp_total / 10.0) as usize + 1
-        } else {
-            1
-        };
-        let step_size = dp_total / n_steps as f64;
-
-        for kk in 0..n_steps {
-            let p1 = curr_p - kk as f64 * step_size;
-            let p2 = curr_p - (kk + 1) as f64 * step_size;
-            let p_mid = (p1 + p2) / 2.0;
-
-            let (t_env, td_env) = env_at(sc, p_mid, &mut cur);
-            bufs.steps.push(SubStep {
-                p_mid,
-                pwrp: (p_mid / 1000.0_f64).powf(ROCP),
-                tv_env: virtual_temp(t_env, p_mid, td_env),
-                ln12: (p1 / p2).ln(),
-            });
-        }
-
-        curr_p = target_p;
-        curr_level = if clamped { None } else { Some(idx) };
-    }
+    moist_steps(&v, p_lcl, p_top_limit, &mut cur, None, &mut bufs.steps);
 
     let steps = &bufs.steps;
     satlift_many(steps.len(), |j| (steps[j].p_mid, steps[j].pwrp), thetam, wtm, &mut bufs.tp);
@@ -921,9 +892,6 @@ fn parcel_ascent(
             total_cape += val;
         } else {
             total_cin += val;
-            if total_cin < cin_floor {
-                return (total_cape, total_cin, h_lcl, h_lfc);
-            }
         }
     }
 
@@ -984,7 +952,7 @@ fn satlift_lanes(p: &[f64; LANES], pwrp: &[f64; LANES], thetam: f64, wtm: f64) -
 /// `out[j] = satlift_pw(p_j, pwrp_j, thetam, wtm)` for `(p_j, pwrp_j) = get(j)`,
 /// `j < count`, computed `LANES` at a time.
 #[inline]
-fn satlift_many<F: Fn(usize) -> (f64, f64)>(
+pub(super) fn satlift_many<F: Fn(usize) -> (f64, f64)>(
     count: usize,
     get: F,
     thetam: f64,
@@ -1014,115 +982,10 @@ fn satlift_many<F: Fn(usize) -> (f64, f64)>(
 
 /// Work buffers of one parcel ascent.
 #[derive(Default)]
-pub(crate) struct AscentBufs {
+struct AscentBufs {
     b: Vec<f64>,
     tp: Vec<f64>,
     steps: Vec<SubStep>,
-}
-
-/// Column context for the effective-inflow search: the surface-augmented
-/// column (as `find_effective_inflow_layer` receives it) with the dewpoint
-/// clamp `cape_cin_core` applies to model levels, and per-level tables.
-#[derive(Default)]
-pub(crate) struct EffectiveColumnScratch {
-    tdl: Vec<f64>,
-    lnp: Vec<f64>,
-    pwrp: Vec<f64>,
-    tv_env: Vec<f64>,
-    parcel: ParcelScratch,
-    bufs: AscentBufs,
-    seg: SegmentCache,
-}
-
-/// For each start level `k` of a column, the `(cape, cin)` that
-/// `cape_cin_core_reference(&p[k..], &t[k..], &td[k..], &h[k..], p[k], t[k],
-/// td[k], "sb", 100, 300, None)` returns, except that the parcel returns early
-/// once its CIN is below `cin_floor` (then cin < cin_floor as well).
-/// `visit(k, cape, cin)` returns false to stop. Returns false (nothing visited)
-/// when the column is not strictly decreasing in pressure: the caller then uses
-/// the reference path.
-pub(crate) fn effective_parcels_scan(
-    ec: &mut EffectiveColumnScratch,
-    p: &[f64],
-    t: &[f64],
-    td: &[f64],
-    h: &[f64],
-    cin_floor: f64,
-    mut visit: impl FnMut(usize, f64, f64) -> bool,
-) -> bool {
-    let m = p.len();
-    if !(0..m.saturating_sub(1)).all(|i| p[i] > p[i + 1]) {
-        return false;
-    }
-    ec.tdl.clear();
-    ec.lnp.clear();
-    ec.pwrp.clear();
-    ec.tv_env.clear();
-    for i in 0..m {
-        let dewpoint = td[i];
-        let temperature = t[i];
-        let tdl = if dewpoint <= temperature {
-            dewpoint
-        } else {
-            temperature
-        };
-        ec.tdl.push(tdl);
-        ec.lnp.push(p[i].ln());
-        ec.pwrp.push((p[i] / 1000.0_f64).powf(ROCP));
-        ec.tv_env.push(virtual_temp(temperature, p[i], tdl));
-    }
-    ec.seg.reset(m);
-
-    for k in 0..m {
-        if m - k < 2 {
-            break;
-        }
-        let psfc = p[k];
-        let t2m = t[k];
-        let (cape_k, cin_k) = if psfc > 2000.0 || t2m > 150.0 {
-            let (c, ci, _, _) = cape_cin_core_reference(
-                &p[k..], &t[k..], &td[k..], &h[k..], psfc, t2m, td[k], "sb", 100.0, 300.0, None,
-            );
-            (c, ci)
-        } else {
-            let mut td2m_val = td[k];
-            if td2m_val > t2m {
-                td2m_val = t2m;
-            }
-            let sc = &mut ec.parcel;
-            sc.clear();
-            sc.p.push(psfc);
-            sc.t.push(t2m);
-            sc.td.push(td2m_val);
-            sc.h.push(0.0);
-            sc.lnp.push(ec.lnp[k]);
-            sc.pwrp.push(ec.pwrp[k]);
-            sc.tv_env.push(virtual_temp(t2m, psfc, td2m_val));
-            sc.p.extend_from_slice(&p[k..]);
-            sc.t.extend_from_slice(&t[k..]);
-            sc.td.extend_from_slice(&ec.tdl[k..]);
-            sc.h.extend_from_slice(&h[k..]);
-            sc.lnp.extend_from_slice(&ec.lnp[k..]);
-            sc.pwrp.extend_from_slice(&ec.pwrp[k..]);
-            sc.tv_env.extend_from_slice(&ec.tv_env[k..]);
-            sc.mono = true;
-            let (c, ci, _, _) = parcel_ascent(
-                &ec.parcel,
-                &mut ec.bufs,
-                psfc,
-                t2m,
-                td2m_val,
-                None,
-                Some((&mut ec.seg, k)),
-                cin_floor,
-            );
-            (c, ci)
-        };
-        if !visit(k, cape_k, cin_k) {
-            break;
-        }
-    }
-    true
 }
 
 /// The v0.2.50 `cape_cin_core`, unchanged; kept as the reference the tests

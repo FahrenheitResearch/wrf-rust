@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use crate::compute::ComputeOpts;
 use crate::error::WrfResult;
 use crate::file::{SharedField, WrfFile};
+use crate::met::effective_scan::{self, EffectiveColumnScratch};
 
 const CAPE_STACK_FIELDS: usize = 4;
 const EFFECTIVE_LAYER_STACK_FIELDS: usize = 6;
@@ -345,78 +346,34 @@ pub(crate) fn find_effective_inflow_layer(
     })
 }
 
-/// Same result as [`find_effective_inflow_layer`], bit for bit. The parcel
-/// ascents share per-column tables and interior sub-steps, and a parcel stops
-/// as soon as its CIN is below -250 J/kg: CIN only decreases (or becomes NaN)
-/// along the ascent, so `cin_k >= -250.0` is false either way and its CAPE is
-/// never read. Columns that are not strictly decreasing in pressure take the
-/// reference path.
+/// Same result as [`find_effective_inflow_layer`], bit for bit, from the scan in
+/// [`crate::met::effective_scan`]. Columns that scan does not take (missing
+/// values, pressure not strictly decreasing) go to the reference.
 pub(crate) fn find_effective_inflow_layer_fast(
-    ec: &mut crate::met::thermo::EffectiveColumnScratch,
+    ec: &mut EffectiveColumnScratch,
     p_prof: &[f64],
     t_prof: &[f64],
     td_prof: &[f64],
     h_prof: &[f64],
 ) -> Option<EffectiveLayerColumn> {
-    let mut eff_base: Option<usize> = None;
-    let mut eff_top: Option<usize> = None;
-    let mut mu_cape = 0.0f64;
-    let mut mu_idx: Option<usize> = None;
-
-    let scanned = crate::met::thermo::effective_parcels_scan(
-        ec,
-        p_prof,
-        t_prof,
-        td_prof,
-        h_prof,
-        -250.0,
-        |k, cape_k, cin_k| {
-            if cape_k >= 100.0 && cin_k >= -250.0 {
-                if eff_base.is_none() {
-                    eff_base = Some(k);
-                }
-                eff_top = Some(k);
-                if cape_k > mu_cape {
-                    mu_cape = cape_k;
-                    mu_idx = Some(k);
-                }
-                true
-            } else {
-                eff_base.is_none()
-            }
-        },
-    );
-    if !scanned {
+    let Some(scanned) = effective_scan::scan(ec, p_prof, t_prof, td_prof, 100.0, -250.0) else {
         return find_effective_inflow_layer(p_prof, t_prof, td_prof, h_prof);
-    }
-
-    let (base_idx, top_idx, mu_idx) = match (eff_base, eff_top, mu_idx) {
-        (Some(base_idx), Some(top_idx), Some(mu_idx)) => (base_idx, top_idx, mu_idx),
-        _ => return None,
     };
+    let layer = scanned?;
 
-    let mu_el_h = if p_prof.len() - mu_idx >= 2 {
-        crate::met::thermo::el(&p_prof[mu_idx..], &t_prof[mu_idx..], &td_prof[mu_idx..]).and_then(
-            |(el_pres, _)| {
-                if el_pres > 0.0 {
-                    Some(crate::met::thermo::get_height_at_pres(
-                        el_pres, p_prof, h_prof,
-                    ))
-                } else {
-                    None
-                }
-            },
-        )
-    } else {
-        None
-    };
+    let mu_el_p = layer.mu_el.unwrap_or_else(|| {
+        crate::met::thermo::el(&p_prof[layer.mu..], &t_prof[layer.mu..], &td_prof[layer.mu..])
+            .map(|(el_pres, _)| el_pres)
+    });
 
     Some(EffectiveLayerColumn {
-        base_idx,
-        base_h: h_prof[base_idx],
-        top_h: h_prof[top_idx],
-        mu_cape,
-        mu_el_h,
+        base_idx: layer.base,
+        base_h: h_prof[layer.base],
+        top_h: h_prof[layer.top],
+        mu_cape: layer.mu_cape,
+        mu_el_h: mu_el_p
+            .filter(|&el_pres| el_pres > 0.0)
+            .map(|el_pres| crate::met::thermo::get_height_at_pres(el_pres, p_prof, h_prof)),
     })
 }
 
@@ -446,7 +403,7 @@ pub(crate) fn effective_inflow_layer_grid(
     stacked
         .par_chunks_mut(EFFECTIVE_LAYER_STACK_FIELDS)
         .enumerate()
-        .for_each_init(crate::met::thermo::EffectiveColumnScratch::default, |ec, (ij, values)| {
+        .for_each_init(EffectiveColumnScratch::default, |ec, (ij, values)| {
             let (p_prof, t_prof, td_prof, h_prof) = build_surface_augmented_thermo_column(
                 &pres_hpa, &tc, &qv, &h_agl, psfc[ij], t2[ij], q2[ij], nz, nxy, ij,
             );
@@ -1116,7 +1073,7 @@ mod tests {
 
     #[test]
     fn effective_inflow_fast_matches_reference_bit_for_bit() {
-        let mut ec = crate::met::thermo::EffectiveColumnScratch::default();
+        let mut ec = EffectiveColumnScratch::default();
         let mut with_layer = 0;
         for (p, t, td, h) in synthetic_columns(600) {
             let a = find_effective_inflow_layer_fast(&mut ec, &p, &t, &td, &h);
@@ -1163,7 +1120,7 @@ mod tests {
             let (nz, nxy) = (f.nz, f.nx * f.ny);
             let bad: usize = (0..nxy)
                 .into_par_iter()
-                .map_init(crate::met::thermo::EffectiveColumnScratch::default, |ec, ij| {
+                .map_init(EffectiveColumnScratch::default, |ec, ij| {
                     let (p, tt, td, h) = build_surface_augmented_thermo_column(
                         &pres_hpa, &tc, &qv, &h_agl, psfc[ij], t2[ij], q2[ij], nz, nxy, ij,
                     );
