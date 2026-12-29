@@ -5,17 +5,49 @@ Rust-powered WRF post-processing with Python bindings. 96 diagnostic variables, 
 ## Install
 
 ```bash
-python -m pip install --force-reinstall "wrf-rust==0.2.52"
+python -m pip install --force-reinstall "wrf-rust==0.2.53"
 ```
 
 Pre-built wheels for Python 3.10-3.14 on Linux, macOS, and Windows. No Rust toolchain, no system libraries, no conda required.
 
-`0.2.52` is the current release of the `0.2.x` compatibility line for
+`0.2.53` is the current release of the `0.2.x` compatibility line for
 applications built against `0.2.35` and later, including WRF-Runner. An
 unpinned `pip install -U wrf-rust` selects it; pinning the exact version as
 shown above keeps a plotting setup reproducible. The step from `0.2.39` to
 `0.2.50` is only a numbering choice: there are no `0.2.40` to `0.2.49`
 releases.
+
+## 0.2.53 Faster Effective Inflow Layer on Nest Start Files, Same Values
+
+Every value compared is bit-identical to `0.2.52`, and nothing changes in
+behaviour, arguments or defaults.
+
+Faster: the effective inflow layer, and with it `effective_cape`,
+`effective_srh`, `ebwd` and the effective-layer forms of STP and SCP, in columns
+where pressure rises with height at some levels. The first file of a nest can be
+like that, when its state is interpolated from a grid with other levels. On one
+such file (360 x 360 columns, 64 levels, rising pressure in every column), CPU
+time:
+
+| `effective_inflow` | `0.2.52` | `0.2.53` |
+| --- | --- | --- |
+| 1 thread | 61.2 s | 4.1 s |
+| 4 threads | 64.2 s | 5.0 s |
+
+That is the variable alone, after its input fields were read, on a busy shared
+x86-64 machine with AVX2; one run with 1 thread, the better of two with 4. Files
+in which pressure falls throughout were fast already.
+
+What changed: the bounds that settle most parcels needed every level to have a
+lower pressure than the one below it, so in such columns the parcels were lifted
+one by one. The bounds now follow the levels at which the ascent really stops.
+
+How identical was checked: 17 outputs of that file gave the same bytes as
+`0.2.51`, and `0.2.52` and `0.2.53` gave the same maps and soundings files, byte
+for byte, for a block of its columns and for seven other files. The effective
+layer was also compared with lifting every parcel, on all 428,985 columns of
+five real files and on 1.78 million made-up soundings, the pressures of four in
+five of them disturbed: 0 differences.
 
 ## 0.2.52 Faster Effective Inflow Layer, Same Values
 
