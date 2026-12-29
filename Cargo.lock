@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "wrf-py"
-version = "0.2.52"
+version = "0.2.53"
 dependencies = [
  "ndarray 0.17.2",
  "numpy",
