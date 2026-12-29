@@ -238,6 +238,53 @@ fn effective_layer_cache_key(t: usize, lake_interp: Option<f64>) -> String {
     format!("effective_layer_stack_{t}_{lake_interp}")
 }
 
+/// A model column with the 2-m values in front, surface first (hPa, C, m AGL).
+#[derive(Default)]
+struct ThermoColumn {
+    p: Vec<f64>,
+    t: Vec<f64>,
+    td: Vec<f64>,
+    h: Vec<f64>,
+}
+
+impl ThermoColumn {
+    /// Load column `ij`, reusing the buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn fill(
+        &mut self,
+        pres_hpa: &[f64],
+        tc: &[f64],
+        qv: &[f64],
+        h_agl: &[f64],
+        psfc_pa: f64,
+        t2_k: f64,
+        q2_kgkg: f64,
+        nz: usize,
+        nxy: usize,
+        ij: usize,
+    ) {
+        for a in [&mut self.p, &mut self.t, &mut self.td, &mut self.h] {
+            a.clear();
+            a.reserve(nz + 1);
+        }
+        let (psfc_hpa, t2_c, td2_c) = surface_parcel_from_2m(psfc_pa, t2_k, q2_kgkg);
+        self.p.push(psfc_hpa);
+        self.t.push(t2_c);
+        self.td.push(td2_c);
+        self.h.push(0.0);
+
+        for k in 0..nz {
+            let idx = k * nxy + ij;
+            self.p.push(pres_hpa[idx]);
+            self.t.push(tc[idx]);
+            self.td
+                .push(crate::met::composite::dewpoint_from_q(qv[idx], pres_hpa[idx]).min(tc[idx]));
+            self.h.push(h_agl[idx]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_surface_augmented_thermo_column(
     pres_hpa: &[f64],
     tc: &[f64],
@@ -250,29 +297,13 @@ pub(crate) fn build_surface_augmented_thermo_column(
     nxy: usize,
     ij: usize,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    let (psfc_hpa, t2_c, td2_c) = surface_parcel_from_2m(psfc_pa, t2_k, q2_kgkg);
-    let mut p_prof = Vec::with_capacity(nz + 1);
-    let mut t_prof = Vec::with_capacity(nz + 1);
-    let mut td_prof = Vec::with_capacity(nz + 1);
-    let mut h_prof = Vec::with_capacity(nz + 1);
-
-    p_prof.push(psfc_hpa);
-    t_prof.push(t2_c);
-    td_prof.push(td2_c);
-    h_prof.push(0.0);
-
-    for k in 0..nz {
-        let idx = k * nxy + ij;
-        p_prof.push(pres_hpa[idx]);
-        t_prof.push(tc[idx]);
-        td_prof.push(crate::met::composite::dewpoint_from_q(qv[idx], pres_hpa[idx]).min(tc[idx]));
-        h_prof.push(h_agl[idx]);
-    }
-
-    (p_prof, t_prof, td_prof, h_prof)
+    let mut c = ThermoColumn::default();
+    c.fill(pres_hpa, tc, qv, h_agl, psfc_pa, t2_k, q2_kgkg, nz, nxy, ij);
+    (c.p, c.t, c.td, c.h)
 }
 
-pub(crate) fn find_effective_inflow_layer(
+#[cfg(test)]
+fn find_effective_inflow_layer(
     p_prof: &[f64],
     t_prof: &[f64],
     td_prof: &[f64],
@@ -347,8 +378,7 @@ pub(crate) fn find_effective_inflow_layer(
 }
 
 /// Same result as [`find_effective_inflow_layer`], bit for bit, from the scan in
-/// [`crate::met::effective_scan`]. Columns that scan does not take (missing
-/// values, pressure not strictly decreasing) go to the reference.
+/// [`crate::met::effective_scan`].
 pub(crate) fn find_effective_inflow_layer_fast(
     ec: &mut EffectiveColumnScratch,
     p_prof: &[f64],
@@ -356,10 +386,7 @@ pub(crate) fn find_effective_inflow_layer_fast(
     td_prof: &[f64],
     h_prof: &[f64],
 ) -> Option<EffectiveLayerColumn> {
-    let Some(scanned) = effective_scan::scan(ec, p_prof, t_prof, td_prof, 100.0, -250.0) else {
-        return find_effective_inflow_layer(p_prof, t_prof, td_prof, h_prof);
-    };
-    let layer = scanned?;
+    let layer = effective_scan::scan(ec, p_prof, t_prof, td_prof, h_prof, 100.0, -250.0)?;
 
     let mu_el_p = layer.mu_el.unwrap_or_else(|| {
         crate::met::thermo::el(&p_prof[layer.mu..], &t_prof[layer.mu..], &td_prof[layer.mu..])
@@ -403,13 +430,9 @@ pub(crate) fn effective_inflow_layer_grid(
     stacked
         .par_chunks_mut(EFFECTIVE_LAYER_STACK_FIELDS)
         .enumerate()
-        .for_each_init(EffectiveColumnScratch::default, |ec, (ij, values)| {
-            let (p_prof, t_prof, td_prof, h_prof) = build_surface_augmented_thermo_column(
-                &pres_hpa, &tc, &qv, &h_agl, psfc[ij], t2[ij], q2[ij], nz, nxy, ij,
-            );
-            if let Some(layer) =
-                find_effective_inflow_layer_fast(ec, &p_prof, &t_prof, &td_prof, &h_prof)
-            {
+        .for_each_init(<(EffectiveColumnScratch, ThermoColumn)>::default, |(ec, c), (ij, values)| {
+            c.fill(&pres_hpa, &tc, &qv, &h_agl, psfc[ij], t2[ij], q2[ij], nz, nxy, ij);
+            if let Some(layer) = find_effective_inflow_layer_fast(ec, &c.p, &c.t, &c.td, &c.h) {
                 values[0] = layer.base_idx as f64;
                 values[1] = layer.base_h;
                 values[2] = layer.top_h;
@@ -1095,6 +1118,134 @@ mod tests {
             assert_eq!(key(a), key(b));
         }
         assert!(with_layer > 50, "synthetic set must exercise real layers: {with_layer}");
+    }
+
+    /// (T, Td) at the given pressures, straight lines in ln p between knots
+    /// `(p, T, Td)`, on levels 12 hPa apart; heights from the thickness.
+    fn sounding(knots: &[(f64, f64, f64)]) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let (mut p, mut t, mut td, mut h) = (vec![], vec![], vec![], vec![]);
+        let mut pk = knots[0].0;
+        while pk >= knots[knots.len() - 1].0 {
+            let i = knots.windows(2).position(|w| pk >= w[1].0).unwrap();
+            let ((p0, t0, d0), (p1, t1, d1)) = (knots[i], knots[i + 1]);
+            let x = (p0 / pk).ln() / (p0 / p1).ln();
+            p.push(pk);
+            t.push(t0 + x * (t1 - t0));
+            td.push(d0 + x * (d1 - d0));
+            h.push(8000.0 * (knots[0].0 / pk).ln());
+            pk -= 12.0;
+        }
+        (p, t, td, h)
+    }
+
+    /// CAPE and CIN of the parcel from every level, from the reference.
+    fn every_parcel(p: &[f64], t: &[f64], td: &[f64], h: &[f64]) -> Vec<(f64, f64)> {
+        (0..p.len() - 1)
+            .map(|k| {
+                let (cape, cin, _, _) = crate::met::thermo::cape_cin_core_reference(
+                    &p[k..], &t[k..], &td[k..], &h[k..], p[k], t[k], td[k], "sb", 100.0, 300.0,
+                    None,
+                );
+                (cape, cin)
+            })
+            .collect()
+    }
+
+    fn both_ways(p: &[f64], t: &[f64], td: &[f64], h: &[f64]) -> Option<EffectiveLayerColumn> {
+        let fast =
+            find_effective_inflow_layer_fast(&mut EffectiveColumnScratch::default(), p, t, td, h);
+        let reference = find_effective_inflow_layer(p, t, td, h);
+        // NaN prints as NaN, and every other f64 prints exactly
+        assert_eq!(format!("{fast:?}"), format!("{reference:?}"));
+        fast
+    }
+
+    #[test]
+    fn effective_layer_absent_in_stable_air() {
+        for (t0, td0) in [(-20.0, -23.0), (-5.0, -5.0), (10.0, -5.0), (30.0, -15.0)] {
+            let (p, t, td, h) = sounding(&[
+                (1000.0, t0, td0),
+                (850.0, t0 + 2.0, td0 - 6.0),
+                (500.0, t0 - 22.0, td0 - 30.0),
+                (200.0, t0 - 45.0, td0 - 60.0),
+                (60.0, t0 - 40.0, td0 - 65.0),
+            ]);
+            assert!(every_parcel(&p, &t, &td, &h).iter().all(|&(cape, _)| cape < 100.0));
+            assert!(both_ways(&p, &t, &td, &h).is_none());
+        }
+    }
+
+    const WARM_SECTOR: [(f64, f64, f64); 6] = [
+        (1000.0, 32.0, 23.0),
+        (880.0, 21.5, 18.0),
+        (700.0, 9.0, -4.0),
+        (500.0, -11.0, -30.0),
+        (220.0, -55.0, -70.0),
+        (60.0, -58.0, -85.0),
+    ];
+
+    #[test]
+    fn effective_layer_from_the_ground() {
+        let (p, t, td, h) = sounding(&WARM_SECTOR);
+        let layer = both_ways(&p, &t, &td, &h).expect("layer");
+        assert_eq!((layer.base_idx, layer.base_h), (0, 0.0));
+        assert!(layer.top_h > 0.0 && layer.mu_cape > 1500.0);
+        assert!(layer.mu_el_h.unwrap() > 9_000.0);
+    }
+
+    #[test]
+    fn effective_layer_above_a_cold_surface() {
+        // The warm sector's air from 880 hPa up over a cold dome.
+        let mut knots = vec![(1000.0, 8.0, 5.0), (930.0, 6.0, 4.0)];
+        knots.extend_from_slice(&WARM_SECTOR[1..]);
+        let (p, t, td, h) = sounding(&knots);
+        let layer = both_ways(&p, &t, &td, &h).expect("layer");
+        let parcels = every_parcel(&p, &t, &td, &h);
+        assert!(layer.base_idx > 3 && layer.top_h > layer.base_h);
+        assert!(parcels[..layer.base_idx].iter().all(|&(cape, cin)| cape < 100.0 || cin < -250.0));
+    }
+
+    #[test]
+    fn effective_layer_cut_by_cin() {
+        // Moisture falls off below a strong cap: parcels a little above the
+        // ground still have CAPE, but too much CIN.
+        let (p, t, td, h) = sounding(&[
+            (1000.0, 32.0, 23.5),
+            (900.0, 23.5, 16.5),
+            (870.0, 27.0, 5.0),
+            (700.0, 12.0, -10.0),
+            (500.0, -11.0, -30.0),
+            (220.0, -55.0, -70.0),
+            (60.0, -58.0, -85.0),
+        ]);
+        let layer = both_ways(&p, &t, &td, &h).expect("layer");
+        assert_eq!(layer.base_idx, 0);
+        let top = h.iter().position(|&z| z == layer.top_h).unwrap();
+        let (cape, cin) = every_parcel(&p, &t, &td, &h)[top + 1];
+        assert!(cape >= 100.0 && cin < -250.0, "{cape} {cin}");
+    }
+
+    /// Model levels that are not below one another in pressure: the lowest one
+    /// at a higher pressure than the surface (seen under strong storms), and
+    /// two equal ones aloft. Then missing values, at every level in turn.
+    #[test]
+    fn effective_layer_of_irregular_columns() {
+        let (p, t, td, h) = sounding(&WARM_SECTOR);
+        for rise in [0.0, 0.005, 0.5, 11.9, 12.0, 14.0] {
+            let mut q = p.clone();
+            q[0] = q[1] - rise;
+            assert!(both_ways(&q, &t, &td, &h).is_some());
+        }
+        for k in 0..p.len() - 1 {
+            let mut q = p.clone();
+            q[k + 1] = q[k];
+            both_ways(&q, &t, &td, &h);
+            for field in 0..3 {
+                let mut c = [p.clone(), t.clone(), td.clone()];
+                c[field][k] = f64::NAN;
+                both_ways(&c[0], &c[1], &c[2], &h);
+            }
+        }
     }
 
     /// Every column of real wrfout files: the effective-layer fields and the

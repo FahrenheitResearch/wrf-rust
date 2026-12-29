@@ -3,113 +3,104 @@
 //!
 //! The search asks two yes/no questions of every parcel (CAPE >= 100 J/kg?
 //! CIN >= -250 J/kg?) and one number of one parcel (the largest CAPE of the
-//! layer). Most of the work of a full ascent is the Newton iteration of
-//! [`super::thermo::satlift`] at every level and sub-step, and nearly all of it
-//! goes into parcels whose two answers are clear long before the last digit.
-//! So each parcel passes three stages and stops at the first that settles it:
+//! layer). Lifting a parcel exactly means a Newton iteration of
+//! [`super::thermo::satlift`] at every level and sub-step, nearly all of it
+//! for parcels whose two answers are clear long before the last digit. Here a
+//! parcel is first bounded, and lifted exactly only if the bounds leave a
+//! question open:
 //!
-//! 1. **Not buoyant anywhere** ([`thetam_floor`]). For every level the moist
-//!    adiabat below which no parcel is buoyant there. A parcel below the
-//!    smallest of these from its own level up has CAPE 0.
-//! 2. **Bounds** ([`MoistTable::bounds`]). The same sums as the exact ascent
-//!    over the same sub-steps, with the parcel temperature from a table whose
-//!    error is bounded, so CAPE and CIN are known to within a few J/kg.
-//! 3. **Exact ascent**, only for parcels whose bounds straddle a threshold and
-//!    for those that can hold the largest CAPE of the layer.
+//! 1. **Column bounds** ([`EffectiveColumnScratch::column_bounds`]). Parcel
+//!    temperature above the LCL depends on the parcel only through its moist
+//!    adiabat `thetam`, and increases with it. CAPE and CIN summed once per
+//!    column along a few fixed adiabats ([`Node`]) therefore enclose those of
+//!    every parcel in between.
+//! 2. **Parcel bounds** ([`MoistTable::bounds`]). The parcel's own sums over
+//!    its own sub-steps, with the parcel temperature from the table: within a
+//!    few J/kg. For the parcels that may hold the largest CAPE, and for those
+//!    column bounds do not settle.
+//! 3. **Exact ascent**, for what is still open: normally the one parcel with
+//!    the largest CAPE.
 //!
-//! Every value that leaves this module comes from stage 3.
+//! Every value that leaves this module comes from an exact ascent.
+//!
+//! What the bounds rest on, for [`MoistTable`] and each checked by a test:
+//! the table's error is below [`Margin::table`] everywhere in its range, and its
+//! values increase with `thetam` and with pressure.
 
 use std::sync::OnceLock;
 
 use super::thermo::{
-    dry_cin, first_level_at_or_above, lcltemp, mixratio, moist_steps, parcel_base, satlift,
-    satlift_many, virtual_temp, wobf, ParcelBase, ParcelView, SegmentCache, SubStep, RD, ROCP,
-    ZEROCNK,
+    cape_cin_core, dry_cin, first_level_at_or_above, lcltemp, moist_steps, moist_tv_many, parcel_base, satlift,
+    virtual_temp, wobf, ParcelBase, ParcelView, SegmentCache, SubStep, RD, ROCP, ZEROCNK,
 };
-
-/// Range of `thetam` (C) in which `satlift` is known to have converged: its
-/// result `t` satisfies `|moist_theta(t) - thetam| < SATLIFT_RESIDUAL` for
-/// every pressure in [`SATLIFT_P_MIN`, 1000) hPa. `satlift` stops after 7
-/// secant steps whether converged or not, so this is a property of the range,
-/// checked on a dense grid by `satlift_residual_is_below_the_margin`.
-const SATLIFT_THETAM: std::ops::RangeInclusive<f64> = -100.0..=60.0;
-const SATLIFT_P_MIN: f64 = 5.0;
-/// Largest residual seen on the grid: 8.1e-4 C.
-const SATLIFT_RESIDUAL: f64 = 5.0e-3;
-
-/// The function `satlift` inverts: the `thetam` of the moist adiabat through
-/// temperature `t` (C) at the pressure with `(p / 1000)^ROCP = pwrp`. Strictly
-/// increasing in `t`: `wobf` increases with a slope below 1.
-#[inline]
-fn moist_theta(t: f64, pwrp: f64) -> f64 {
-    let theta = (t + ZEROCNK) / pwrp - ZEROCNK;
-    theta - wobf(theta) + wobf(t)
-}
-
-/// A `thetam` at or below which no parcel is buoyant at this level: for every
-/// `thetam` in [`SATLIFT_THETAM`] with `thetam <= thetam_floor(p, pwrp,
-/// tv_env)`, `virtual_temp(t, p, t) - tv_env > 0.0` is false for `t =
-/// satlift(p, thetam)`. `-inf` where that cannot be promised.
-///
-/// Why it holds in floating point: `t_low` is found by iteration, but it is
-/// only used if `virtual_temp(t_low, p, t_low) <= tv_env - 1e-6` has been
-/// evaluated and is true. Up to `tv_env` the saturated virtual temperature
-/// increases with temperature (checked: the saturation mixing ratio there is
-/// positive and below 100 g/kg, so the vapour pressure is far below `p`), so
-/// every `t <= t_low` is not buoyant, with 1e-6 C to spare for rounding (about
-/// 1e-13 C). A parcel with `thetam <= moist_theta(t_low) - SATLIFT_RESIDUAL`
-/// has `moist_theta(t) < thetam + SATLIFT_RESIDUAL <= moist_theta(t_low)`,
-/// hence `t < t_low`.
-#[inline]
-fn thetam_floor(p: f64, pwrp: f64, tv_env: f64) -> f64 {
-    let mut t = tv_env;
-    let mut in_range = p >= SATLIFT_P_MIN;
-    for i in 0..3 {
-        let w = mixratio(p, t) / 1000.0;
-        if i == 0 {
-            in_range &= w > 0.0 && w < 0.1;
-        }
-        let tk = t + ZEROCNK;
-        let excess = tk * (1.0 + 0.61 * w) - ZEROCNK - tv_env;
-        t -= excess / (1.0 + 0.61 * w * (1.0 + 5420.0 / tk));
-    }
-    let t_low = t - 2.0e-3;
-    if !(in_range && virtual_temp(t_low, p, t_low) <= tv_env - 1.0e-6) {
-        return f64::NEG_INFINITY;
-    }
-    if p >= 1000.0 {
-        // satlift returns thetam itself
-        return t_low;
-    }
-    moist_theta(t_low, pwrp) - SATLIFT_RESIDUAL
-}
 
 /// Virtual temperature (C) of the saturated parcel, `virtual_temp(t, p, t)`
 /// with `t = satlift(p, thetam)`, tabulated over `(p / 1000)^ROCP` and
-/// `thetam` and interpolated bilinearly.
+/// `thetam` and interpolated linearly in both.
 struct MoistTable {
-    /// `[thetam][pwrp]`: one ascent reads two rows.
+    /// `[thetam][pwrp]`: one parcel reads two rows.
     tv: Vec<f32>,
 }
 
-const TAB_PW0: f64 = 0.25;
+type Row = [f32; TAB_NPW];
+
 const TAB_PW_PER_UNIT: f64 = 256.0;
-const TAB_NPW: usize = 193; // 0.25 ..= 1.0
+/// 204 steps below 1: 3.8 hPa.
+const TAB_PW0: f64 = 1.0 - 204.0 / TAB_PW_PER_UNIT;
+const TAB_NPW: usize = 205;
 const TAB_TH0: f64 = -60.0;
 const TAB_TH_PER_K: f64 = 4.0;
-const TAB_NTH: usize = 421; // -60 ..= 45 C
-/// Bound on the table's error (C) anywhere in its range, `f32` rounding
-/// included. `moist_table_error_is_below_the_margin` samples every cell and
-/// requires half of this.
-const TAB_ERR: f64 = 0.01;
+const TAB_NTH: usize = 461; // -60 ..= 55 C
 
-/// Bounds of one ascent.
+/// How far the statements the bounds rest on can be off (C). The tests of this
+/// module sample each one densely and require half of these numbers.
 #[derive(Clone, Copy)]
-struct Bounds {
-    cape_lo: f64,
-    cape_hi: f64,
-    cin_lo: f64,
-    cin_hi: f64,
+struct Margin {
+    /// The table against `satlift`, `f32` rounding included.
+    table: f64,
+    /// A parcel against the straight line in `thetam` between the table rows of
+    /// the two nodes around it.
+    node: f64,
+    /// How far a parcel can be below its straight line in pressure between two
+    /// levels up to [`MAX_DEPTH`] apart.
+    concave: f64,
+}
+
+/// Increases with `thetam`.
+#[inline]
+fn margin(thetam: f64) -> Margin {
+    let (table, node, concave) = if thetam < 30.0 {
+        (0.006, 0.06, 0.02)
+    } else if thetam < 40.0 {
+        (0.01, 0.1, 0.04)
+    } else {
+        (0.04, 0.3, 0.1)
+    };
+    Margin { table, node, concave }
+}
+
+/// Where a pressure falls in the table's rows.
+#[derive(Clone, Copy)]
+struct Cell {
+    i: u32,
+    x: f32,
+}
+
+/// Pressure 1000 hPa and more, where `satlift` returns `thetam` itself.
+const CELL_BELOW_1000: u32 = u32::MAX - 1;
+/// Outside the table.
+const CELL_NONE: u32 = u32::MAX;
+
+#[inline]
+fn cell(p: f64, pwrp: f64) -> Cell {
+    let x = (pwrp - TAB_PW0) * TAB_PW_PER_UNIT;
+    if p >= 1000.0 {
+        Cell { i: CELL_BELOW_1000, x: 0.0 }
+    } else if x >= 0.0 && x < (TAB_NPW - 1) as f64 {
+        Cell { i: x as u32, x: (x - (x as u32) as f64) as f32 }
+    } else {
+        Cell { i: CELL_NONE, x: 0.0 }
+    }
 }
 
 impl MoistTable {
@@ -130,61 +121,76 @@ impl MoistTable {
         })
     }
 
-    /// The two rows around `thetam` and the weight of the second.
     #[inline]
-    fn rows(&self, thetam: f64) -> Option<(&[f32; TAB_NPW], &[f32; TAB_NPW], f64)> {
+    fn row(&self, j: usize) -> &Row {
+        self.tv[j * TAB_NPW..][..TAB_NPW].try_into().unwrap()
+    }
+
+    /// The moist adiabat `thetam`, `None` outside the table.
+    #[inline]
+    fn adiabat(&self, thetam: f64) -> Option<Adiabat<'_>> {
         let y = (thetam - TAB_TH0) * TAB_TH_PER_K;
         if !(y >= 0.0 && y < (TAB_NTH - 1) as f64) {
             return None;
         }
         let j = y as usize;
-        let a = self.tv[j * TAB_NPW..][..TAB_NPW].try_into().unwrap();
-        let b = self.tv[(j + 1) * TAB_NPW..][..TAB_NPW].try_into().unwrap();
-        Some((a, b, y - j as f64))
+        Some(Adiabat {
+            lo: self.row(j),
+            hi: self.row(j + 1),
+            y: y - j as f64,
+            thetam,
+        })
     }
+}
 
-    /// `None` outside the table.
+/// One moist adiabat of the table.
+struct Adiabat<'a> {
+    lo: &'a Row,
+    hi: &'a Row,
+    y: f64,
+    thetam: f64,
+}
+
+impl Adiabat<'_> {
+    /// Virtual temperature of the parcel at a pressure, NaN outside the table.
     #[inline]
-    fn tv_at(rows: &(&[f32; TAB_NPW], &[f32; TAB_NPW], f64), pwrp: f64) -> Option<f64> {
-        let x = (pwrp - TAB_PW0) * TAB_PW_PER_UNIT;
-        if !(x >= 0.0 && x < (TAB_NPW - 1) as f64) {
-            return None;
+    fn tv(&self, p: f64, c: Cell) -> f64 {
+        let i = c.i as usize;
+        if i < TAB_NPW - 1 {
+            let x = c.x as f64;
+            let at = |r: &Row| r[i] as f64 + x * (r[i + 1] as f64 - r[i] as f64);
+            let (a, b) = (at(self.lo), at(self.hi));
+            a + self.y * (b - a)
+        } else if c.i == CELL_BELOW_1000 {
+            virtual_temp(self.thetam, p, self.thetam)
+        } else {
+            f64::NAN
         }
-        let i = x as usize;
-        let fx = x - i as f64;
-        let (a, b, fy) = rows;
-        let lo = a[i] as f64 + fy * (b[i] as f64 - a[i] as f64);
-        let hi = a[i + 1] as f64 + fy * (b[i + 1] as f64 - a[i + 1] as f64);
-        Some(lo + fx * (hi - lo))
     }
 
-    /// Bounds on what [`exact_sums`] returns for these sub-steps.
+    /// Bounds on what [`exact_sums`] returns for these sub-steps, `None` if one
+    /// is outside the table.
     ///
-    /// Both sum `RD * (tv_parc - tv_env) * ln12` over the same sub-steps,
-    /// split by sign. `tv_parc` is off by at most `TAB_ERR`, and neither the
-    /// positive nor the negative part of a number moves by more than the
-    /// number does, so each sum is off by at most `RD * TAB_ERR * sum(ln12)`
-    /// (`ln12 > 0`). The added 1e-3 J/kg is for the rounding of the sums
-    /// (about 1e-10 J/kg).
-    #[inline]
-    fn bounds(&self, steps: &[SubStep], thetam: f64, dry_cin: f64) -> Option<Bounds> {
-        let rows = self.rows(thetam)?;
+    /// Both sum `RD * (tv_parc - tv_env) * ln12` over the same sub-steps, split
+    /// by sign. `tv_parc` is off by at most `Margin::table`, and neither the positive
+    /// nor the negative part of a number moves by more than the number does, so
+    /// each sum is off by at most `RD * Margin::table * sum(ln12)` (`ln12 > 0`). The
+    /// added 1e-3 J/kg is for the rounding of the sums (about 1e-10 J/kg).
+    fn bounds(&self, steps: &[SubStep], dry_cin: f64) -> Option<Bounds> {
         let mut cape = 0.0_f64;
         let mut cin = dry_cin;
         let mut depth = 0.0_f64;
         for st in steps {
-            let tv_parc = if st.p_mid >= 1000.0 {
-                // satlift returns thetam itself
-                virtual_temp(thetam, st.p_mid, thetam)
-            } else {
-                Self::tv_at(&rows, st.pwrp)?
-            };
+            let tv_parc = self.tv(st.p_mid, cell(st.p_mid, st.pwrp));
+            if tv_parc.is_nan() {
+                return None;
+            }
             let val = RD * (tv_parc - st.tv_env) * st.ln12;
             cape += val.max(0.0);
             cin += val.min(0.0);
             depth += st.ln12;
         }
-        let err = RD * TAB_ERR * depth + 1.0e-3;
+        let err = RD * margin(self.thetam).table * depth + 1.0e-3;
         Some(Bounds {
             cape_lo: cape - err,
             cape_hi: cape + err,
@@ -194,22 +200,89 @@ impl MoistTable {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Bounds {
+    cape_lo: f64,
+    cape_hi: f64,
+    cin_lo: f64,
+    cin_hi: f64,
+}
+
+/// What bounds say about "CAPE >= `cape_min` and CIN >= `cin_min`".
+enum Verdict {
+    In,
+    Out,
+    Open,
+}
+
+impl Bounds {
+    #[inline]
+    fn verdict(&self, cape_min: f64, cin_min: f64) -> Verdict {
+        if self.cape_hi < cape_min || self.cin_hi < cin_min {
+            Verdict::Out
+        } else if self.cape_lo >= cape_min && self.cin_lo >= cin_min {
+            Verdict::In
+        } else {
+            Verdict::Open
+        }
+    }
+}
+
+/// Table rows from one [`Node`] to the next: 1 C.
+const NODE_ROWS: usize = 4;
+const NODES: usize = (TAB_NTH - 1) / NODE_ROWS + 1;
+
+/// The buoyant energy of the column along one fixed moist adiabat, a row of the
+/// table. "Segment `a`" is the layer between levels `a` and `a + 1`.
+#[derive(Default)]
+struct Node {
+    /// Highest level at which a parcel on this adiabat, or a cooler one, may
+    /// be buoyant; -1 for none.
+    top: isize,
+    /// Whether the sums below are made, and `mixed` with the next node.
+    summed: bool,
+    mixed_with_next: bool,
+    /// `RD * (tv_parc - tv_env) * ln12` (J/kg) of every sub-step of the strip.
+    energy: Vec<f64>,
+    /// Sums of its positive and negative parts from the strip's first segment
+    /// up to each level.
+    cape: Vec<f64>,
+    cin: Vec<f64>,
+    /// The same sum of `min(|energy here|, |energy of the next node|)` over the
+    /// sub-steps at which the two have opposite signs.
+    mixed: Vec<f64>,
+}
+
+/// The sub-steps of the segments `first..end` of a column, in order, with
+/// their positions in the table's rows.
+#[derive(Default)]
+struct Strip {
+    first: usize,
+    end: usize,
+    /// Where each segment's sub-steps start.
+    start: Vec<u32>,
+    cell: Vec<Cell>,
+    p: Vec<f64>,
+    tv_env: Vec<f64>,
+    /// `RD * ln12`
+    weight: Vec<f64>,
+}
+
 /// CAPE and CIN of one ascent from its sub-steps: the sums of
 /// `cape_cin_core_reference`, same operations in the same order. Stops once
 /// CIN is below `cin_min`: it never increases, and a parcel below it is not
 /// used.
 fn exact_sums(
     steps: &[SubStep],
-    tp: &mut Vec<f64>,
+    tv: &mut Vec<f64>,
     base: &ParcelBase,
     dry_cin: f64,
     cin_min: f64,
 ) -> (f64, f64) {
-    satlift_many(steps.len(), |j| (steps[j].p_mid, steps[j].pwrp), base.thetam, base.wtm, tp);
+    moist_tv_many(steps.len(), |j| (steps[j].p_mid, steps[j].pwrp), base.thetam, base.wtm, tv);
     let mut cape = 0.0_f64;
     let mut cin = dry_cin;
-    for (st, &t_parc) in steps.iter().zip(tp.iter()) {
-        let tv_parc = virtual_temp(t_parc, st.p_mid, t_parc);
+    for (st, &tv_parc) in steps.iter().zip(tv.iter()) {
         let val = RD * (tv_parc - st.tv_env) * st.ln12;
         if val > 0.0 {
             cape += val;
@@ -223,42 +296,32 @@ fn exact_sums(
     (cape, cin)
 }
 
-/// The highest buoyant level at or above `start_idx` and the parcel's
-/// equilibrium-level pressure, or `None` when no level is buoyant.
+/// The highest buoyant level from `start_idx` to `top` and the parcel's
+/// equilibrium-level pressure, or `None` when no level is buoyant. The caller
+/// knows that no level above `top` is buoyant.
 ///
 /// The first pass of the reference walks up from the LCL and overwrites its EL
 /// at the end of every buoyant run, so the last run alone sets it: the top
 /// level if that run reaches it, else the crossing between its highest level
 /// and the next. Walking down from the top, the first buoyant level is that
-/// one. `floors[s - 1]` is the [`thetam_floor`] of index `s`: levels it rules
-/// out need no ascent. Index 0 repeats index 1 (see [`EffectiveColumnScratch`]).
+/// one. Index 0 repeats index 1 (see [`EffectiveColumnScratch`]).
 fn last_buoyant_level(
     v: &ParcelView,
-    floors: &[f64],
     start_idx: usize,
+    top: usize,
     base: &ParcelBase,
-    tp: &mut Vec<f64>,
+    tv: &mut Vec<f64>,
 ) -> Option<(usize, f64)> {
     let n = v.p.len();
-    let use_floors = SATLIFT_THETAM.contains(&base.thetam);
     let lowest = start_idx.max(1);
-    let mut i = n;
-    while i > lowest {
-        if use_floors && base.thetam <= floors[i - 2] {
-            i -= 1;
-            continue;
-        }
-        // Level i - 1 may be buoyant: it, the level above it (for the
-        // crossing) and the two below, in one group.
-        let hi = i.min(n - 1);
-        let lo = hi.saturating_sub(3).max(lowest);
-        satlift_many(hi + 1 - lo, |j| (v.p[lo + j], v.pwrp[lo + j]), base.thetam, base.wtm, tp);
-        let buoyancy = |s: usize| {
-            let t_parc = tp[s - lo];
-            virtual_temp(t_parc, v.p[s], t_parc) - v.tv_env[s]
-        };
-        while i > lo {
-            let s = i - 1;
+    let mut s = top;
+    while s >= lowest {
+        // Level s, the level above it (for the crossing) and some below.
+        let hi = (s + 1).min(n - 1);
+        let lo = hi.saturating_sub(7).max(lowest);
+        moist_tv_many(hi + 1 - lo, |j| (v.p[lo + j], v.pwrp[lo + j]), base.thetam, base.wtm, tv);
+        let buoyancy = |s: usize| tv[s - lo] - v.tv_env[s];
+        while s >= lo {
             let buoy_prev = buoyancy(s);
             if buoy_prev > 0.0 {
                 if s == n - 1 {
@@ -274,7 +337,7 @@ fn last_buoyant_level(
                 };
                 return Some((s, el_p));
             }
-            i -= 1;
+            s -= 1;
         }
     }
     None
@@ -294,12 +357,16 @@ pub(crate) struct EffectiveColumnScratch {
     col: Levels,
     /// Slots `..=touched` of `col` have been overwritten.
     touched: usize,
-    /// `thetam_floor` of every level, and its minimum from each level up.
-    floor: Vec<f64>,
-    floor_min: Vec<f64>,
+    /// Table position of every level.
+    cell: Vec<Cell>,
     seg: SegmentCache,
+    strip: Strip,
+    nodes: Vec<Node>,
+    /// Position in `nodes` of the node at each adiabat, `u8::MAX` for none.
+    node_at: Vec<u8>,
+    nodes_used: usize,
     steps: Vec<SubStep>,
-    tp: Vec<f64>,
+    tv: Vec<f64>,
     layer: Vec<LayerParcel>,
 }
 
@@ -324,14 +391,41 @@ impl Levels {
             &mut self.tv_env,
         ]
     }
+
+    fn view(&self, k: usize) -> ParcelView<'_> {
+        ParcelView {
+            p: &self.p[k..],
+            t: &self.t[k..],
+            td: &self.td[k..],
+            lnp: &self.lnp[k..],
+            pwrp: &self.pwrp[k..],
+            tv_env: &self.tv_env[k..],
+            mono: true,
+        }
+    }
 }
 
-/// A parcel of the effective layer: its level and bounds on its CAPE.
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    /// Column bounds.
+    Column,
+    /// The parcel's own bounds, or its exact CAPE.
+    Parcel,
+    /// Exact CAPE from the general ascent: the parcel is below an irregular
+    /// level.
+    General,
+}
+
+/// A parcel of the effective layer: its level, the highest level at which it
+/// may be buoyant, and bounds on its CAPE.
 #[derive(Clone, Copy)]
 struct LayerParcel {
     k: usize,
+    top: usize,
     cape_lo: f64,
     cape_hi: f64,
+    /// How the bounds were found.
+    from: Stage,
 }
 
 /// Effective layer of a column, as level indices.
@@ -347,6 +441,17 @@ pub(crate) struct LayerScan {
     pub mu_el: Option<Option<f64>>,
 }
 
+/// Stage 1 of one parcel.
+enum ColumnStage {
+    /// Not a parcel of the layer: nowhere buoyant, or CIN too low already
+    /// before the LCL.
+    Out,
+    /// Highest level at which it may be buoyant, and its bounds.
+    Bounded(usize, Bounds),
+    /// The same level, but no bounds.
+    Open(usize),
+}
+
 /// One parcel after everything below its moist ascent.
 struct Lifted {
     base: ParcelBase,
@@ -357,56 +462,35 @@ struct Lifted {
 }
 
 impl EffectiveColumnScratch {
-    /// Load a column; false if it is not one [`scan`] handles.
-    fn load(&mut self, p: &[f64], t: &[f64], td: &[f64]) -> bool {
+    /// Load a column of at least two levels that [`regular_from`] accepts.
+    fn load(&mut self, p: &[f64], t: &[f64], td: &[f64]) {
         let m = p.len();
-        if m < 2 {
-            return false;
-        }
-        // Units as the scan expects them (`cape_cin_core_reference` converts
-        // Pa and K when it sees them), no NaN, pressure strictly decreasing.
-        let usable = (0..m).all(|i| {
-            p[i] > 0.0
-                && p[i] <= 2000.0
-                && t[i] <= 150.0
-                && t[i].is_finite()
-                && td[i].is_finite()
-                && (i + 1 == m || p[i] > p[i + 1])
-        });
-        if !usable {
-            return false;
-        }
-
         for a in self.lev.arrays().into_iter().chain(self.col.arrays()) {
             a.clear();
         }
-        self.floor.clear();
+        self.cell.clear();
         for i in 0..m {
             let tdl = if td[i] <= t[i] { td[i] } else { t[i] };
             let pwrp = (p[i] / 1000.0_f64).powf(ROCP);
-            let tv_env = virtual_temp(t[i], p[i], tdl);
             self.lev.p.push(p[i]);
             self.lev.t.push(t[i]);
             self.lev.td.push(tdl);
             self.lev.lnp.push(p[i].ln());
             self.lev.pwrp.push(pwrp);
-            self.lev.tv_env.push(tv_env);
-            self.floor.push(thetam_floor(p[i], pwrp, tv_env));
+            self.lev.tv_env.push(virtual_temp(t[i], p[i], tdl));
+            self.cell.push(cell(p[i], pwrp));
         }
         for (c, l) in self.col.arrays().into_iter().zip(self.lev.arrays()) {
             c.push(l[0]);
             c.extend_from_slice(l);
         }
         self.touched = 0;
-        self.floor_min.clear();
-        self.floor_min.resize(m, f64::INFINITY);
-        let mut low = f64::INFINITY;
-        for i in (0..m).rev() {
-            low = low.min(self.floor[i]);
-            self.floor_min[i] = low;
-        }
         self.seg.reset(m);
-        true
+        self.node_at.clear();
+        self.node_at.resize(NODES, u8::MAX);
+        self.nodes_used = 0;
+        self.strip.first = 0;
+        self.strip.end = 0;
     }
 
     /// Make `col[k..]` the profile of the parcel from level `k`.
@@ -421,26 +505,327 @@ impl EffectiveColumnScratch {
         self.touched = k;
     }
 
-    /// Lift the parcel of level `k` as far as needed to know the sub-steps of
-    /// its moist ascent, left in `steps`. `None` when no level is buoyant or
-    /// CIN is below `cin_min` before the LCL: not a parcel of the layer.
-    fn lift(&mut self, k: usize, cin_min: f64) -> Option<Lifted> {
-        self.view_from(k);
-        let c = &self.col;
-        let v = ParcelView {
-            p: &c.p[k..],
-            t: &c.t[k..],
-            td: &c.td[k..],
-            lnp: &c.lnp[k..],
-            pwrp: &c.pwrp[k..],
-            tv_env: &c.tv_env[k..],
-            mono: true,
+    /// The node on table row `n * NODE_ROWS`, as a position in `nodes`.
+    fn node(&mut self, n: usize) -> usize {
+        if self.node_at[n] != u8::MAX {
+            return self.node_at[n] as usize;
+        }
+        let at = self.nodes_used;
+        self.nodes_used += 1;
+        self.node_at[n] = at as u8;
+        if self.nodes.len() == at {
+            self.nodes.push(Node::default());
+        }
+        let thetam = node_thetam(n);
+        let adiabat = MoistTable::get().adiabat(thetam);
+        self.nodes[at].summed = false;
+        self.nodes[at].mixed_with_next = false;
+        self.nodes[at].top = self.highest_maybe_buoyant(adiabat.as_ref(), self.lev.p.len() - 1, 0);
+        at
+    }
+
+    /// Highest level in `low..=from` at which a parcel on `adiabat` may be
+    /// buoyant, -1 if there is none. Levels outside the table always may.
+    #[inline]
+    fn highest_maybe_buoyant(&self, adiabat: Option<&Adiabat>, from: usize, low: usize) -> isize {
+        let Some(ad) = adiabat else {
+            return from as isize;
         };
+        let err = margin(ad.thetam).table;
+        let mut i = from as isize;
+        while i >= low as isize {
+            let l = i as usize;
+            let out = ad.tv(self.lev.p[l], self.cell[l]) + err <= self.lev.tv_env[l];
+            if !out {
+                return i;
+            }
+            i -= 1;
+        }
+        -1
+    }
+
+    /// Make the strip cover the segments `first..end`.
+    fn want_strip(&mut self, first: usize, end: usize) {
+        let st = &mut self.strip;
+        let have_some = st.first < st.end;
+        if have_some && st.first <= first && end <= st.end {
+            return;
+        }
+        if have_some {
+            st.first = st.first.min(first);
+            st.end = st.end.max(end);
+        } else {
+            // The LCL of the next parcels is often a level or two lower.
+            st.first = first.saturating_sub(2);
+            st.end = end;
+        }
+        st.start.clear();
+        st.cell.clear();
+        st.p.clear();
+        st.tv_env.clear();
+        st.weight.clear();
+        let v = self.lev.view(0);
+        for a in st.first..st.end {
+            st.start.push(st.p.len() as u32);
+            for s in self.seg.segment(&v, a, a) {
+                st.cell.push(cell(s.p_mid, s.pwrp));
+                st.p.push(s.p_mid);
+                st.tv_env.push(s.tv_env);
+                st.weight.push(RD * s.ln12);
+            }
+        }
+        st.start.push(st.p.len() as u32);
+        for node in &mut self.nodes[..self.nodes_used] {
+            node.summed = false;
+            node.mixed_with_next = false;
+        }
+    }
+
+    /// Sum the node at position `at` on row `n * NODE_ROWS` over the strip.
+    fn sum_node(&mut self, at: usize, n: usize) {
+        let node = &mut self.nodes[at];
+        if node.summed {
+            return;
+        }
+        node.summed = true;
+        let st = &self.strip;
+        let row = MoistTable::get().row(n * NODE_ROWS);
+        let thetam = node_thetam(n);
+        node.energy.clear();
+        node.energy.extend((0..st.p.len()).map(|j| {
+            let c = st.cell[j];
+            let i = c.i as usize;
+            let tv_parc = if i < TAB_NPW - 1 {
+                row[i] as f64 + c.x as f64 * (row[i + 1] as f64 - row[i] as f64)
+            } else {
+                // 1000 hPa or more; the strip ends below the table's top
+                virtual_temp(thetam, st.p[j], thetam)
+            };
+            st.weight[j] * (tv_parc - st.tv_env[j])
+        }));
+        let (mut cape, mut cin) = (0.0_f64, 0.0_f64);
+        node.cape.clear();
+        node.cin.clear();
+        for w in st.start.windows(2) {
+            node.cape.push(cape);
+            node.cin.push(cin);
+            for &e in &node.energy[w[0] as usize..w[1] as usize] {
+                cape += e.max(0.0);
+                cin += e.min(0.0);
+            }
+        }
+        node.cape.push(cape);
+        node.cin.push(cin);
+    }
+
+    /// Sum `Node::mixed` of the node at `lo` with the next one, at `hi`.
+    fn sum_mixed(&mut self, lo: usize, hi: usize) {
+        if self.nodes[lo].mixed_with_next {
+            return;
+        }
+        let mut mixed = std::mem::take(&mut self.nodes[lo].mixed);
+        let (cooler, warmer) = (&self.nodes[lo].energy, &self.nodes[hi].energy);
+        let mut sum = 0.0_f64;
+        mixed.clear();
+        for w in self.strip.start.windows(2) {
+            mixed.push(sum);
+            for j in w[0] as usize..w[1] as usize {
+                sum += (-cooler[j]).min(warmer[j]).max(0.0);
+            }
+        }
+        mixed.push(sum);
+        self.nodes[lo].mixed = mixed;
+        self.nodes[lo].mixed_with_next = true;
+    }
+
+    /// Bounds on CAPE and CIN of the parcel from level `k`, from the nodes on
+    /// either side of its adiabat. `Err(true)`: no level at or above the LCL is
+    /// buoyant. `Err(false)`: the nodes cannot say.
+    ///
+    /// Let `a1` be the first level the moist ascent stops at and `T` the
+    /// highest buoyant level. The ascent consists of a part of segment `a1 -
+    /// 1` (from the LCL), all sub-steps of the segments `a1..T`, and a part of
+    /// segment `T` (to the EL). `T` lies between `sure`, the highest level
+    /// whose buoyancy exceeds the table's error, and `top`, the highest whose
+    /// buoyancy may be positive.
+    ///
+    /// Whole segments. With `y` the parcel's place between the nodes, its
+    /// energy in a sub-step is `e = (1 - y) e0 + y e1`, off by at most `weight *
+    /// Margin::node`. If `e0` and `e1` have the same sign, the positive part of `e`
+    /// is the same mean of their positive parts. If not (`e0 < 0 < e1`, as
+    /// energy increases with `thetam`), that mean, `y e1`, exceeds it by
+    /// `min(y e1, (1 - y) |e0|)`, which is not negative and at most `min(e1,
+    /// |e0|)`: `Node::mixed`. The negative part is `e` less the positive one,
+    /// so the mean of the negative parts is too low by the same amount.
+    fn column_bounds(
+        &mut self,
+        k: usize,
+        top: usize,
+        base: &ParcelBase,
+        dry_cin: f64,
+        n: usize,
+    ) -> Result<Bounds, bool> {
+        let m = self.lev.p.len();
+        let p = &self.lev.p;
+        // First level at or above the LCL.
+        let mut start = k;
+        while start < m && p[start] > base.p_lcl {
+            start += 1;
+        }
+        if start == m {
+            return Err(false);
+        }
+        if top < start {
+            return Err(true);
+        }
+        // The first level more than 0.01 hPa above it ends the first segment.
+        // One closer than that is passed over, and the ascent then has up to
+        // 0.01 hPa outside segment `a1 - 1`. `slip` is for the sub-step there:
+        // parcel and environment are far less than 100 C apart at the LCL.
+        let mut a1 = start;
+        while a1 < m && p[a1] >= base.p_lcl - 0.01 {
+            a1 += 1;
+        }
+        if a1 <= k || a1 >= m || top + 1 >= m || self.cell[top + 1].i == CELL_NONE {
+            return Err(false);
+        }
+        let slip = if a1 > start { RD * 100.0 * (0.03 / p[a1]) } else { 0.0 };
+
+        let Some(ad) = MoistTable::get().adiabat(base.thetam) else {
+            return Err(false);
+        };
+        let err = margin(ad.thetam).table;
+        let mut sure = top;
+        while !(ad.tv(p[sure], self.cell[sure]) - err > self.lev.tv_env[sure]) {
+            if sure == start {
+                return Err(false);
+            }
+            sure -= 1;
+        }
+
+        let (first_cape, first_cin) = self.lcl_part(a1 - 1, &ad);
+        let mut last_cape = 0.0_f64;
+        let mut last_cin = 0.0_f64;
+        for t in sure..=top {
+            let (cape, cin) = self.el_part(t, &ad);
+            last_cape = last_cape.max(cape);
+            last_cin = last_cin.min(cin);
+        }
+
+        // The segments `a1..sure` surely, `a1..top` at most.
+        let mut whole = Bounds { cape_lo: 0.0, cape_hi: 0.0, cin_lo: 0.0, cin_hi: 0.0 };
+        if top > a1 {
+            let hi = self.node(n + 1);
+            let lo = self.node(n);
+            let node_top = (self.nodes[hi].top as usize).max(top);
+            let in_table = (top + 1..=node_top).find(|&l| self.cell[l].i == CELL_NONE);
+            self.want_strip(a1, in_table.map_or(node_top, |l| l - 1));
+            self.sum_node(lo, n);
+            self.sum_node(hi, n + 1);
+            self.sum_mixed(lo, hi);
+            let (lo, hi) = (&self.nodes[lo], &self.nodes[hi]);
+            let (from, to) = (a1 - self.strip.first, top - self.strip.first);
+            let surely = sure.max(a1) - self.strip.first;
+            let y = (base.thetam - node_thetam(n)) / (node_thetam(n + 1) - node_thetam(n));
+            let mean = |c: &dyn Fn(&Node) -> &Vec<f64>, end: usize| {
+                (1.0 - y) * (c(lo)[end] - c(lo)[from]) + y * (c(hi)[end] - c(hi)[from])
+            };
+            let mixed = |end: usize| lo.mixed[end] - lo.mixed[from];
+            let off = RD * margin(node_thetam(n + 1)).node * (self.lev.lnp[a1] - self.lev.lnp[top]);
+            whole = Bounds {
+                cape_lo: mean(&|q| &q.cape, surely) - mixed(surely) - off,
+                cape_hi: mean(&|q| &q.cape, to) + off,
+                cin_lo: mean(&|q| &q.cin, to) - off,
+                cin_hi: mean(&|q| &q.cin, surely) + mixed(surely) + off,
+            };
+        }
+        // Rounding of the sums is about 1e-10 J/kg.
+        let slack = slip + 1.0e-3;
+        Ok(Bounds {
+            cape_lo: whole.cape_lo.max(0.0) - slack,
+            cape_hi: whole.cape_hi + first_cape + last_cape + slack,
+            cin_lo: dry_cin + whole.cin_lo + first_cin + last_cin - slack,
+            cin_hi: dry_cin + whole.cin_hi.min(0.0) + slack,
+        })
+    }
+
+    /// `RD * ln(p1 / p2)` of segment `a`, at least that of any part of it, and
+    /// the least and greatest virtual temperature the environment can have in
+    /// it: T and Td are interpolated between its two levels, the virtual
+    /// temperature is not below T, and it increases with T, Td and height.
+    #[inline]
+    fn segment_env(&self, a: usize) -> (f64, f64, f64) {
+        let l = &self.lev;
+        let weight = RD * (l.lnp[a] - l.lnp[a + 1]) * (1.0 + 1.0e-9);
+        let cold = l.t[a].min(l.t[a + 1]);
+        let warm = virtual_temp(l.t[a].max(l.t[a + 1]), l.p[a + 1], l.td[a].max(l.td[a + 1]));
+        (weight, cold, warm)
+    }
+
+    /// Most CAPE and most negative CIN of the part of segment `a` above the
+    /// LCL. The parcel lies between its values at the two levels: its virtual
+    /// temperature decreases with height, except that it increases, by the
+    /// mixing ratio alone, up to 1000 hPa.
+    fn lcl_part(&self, a: usize, ad: &Adiabat) -> (f64, f64) {
+        let (weight, env_cold, env_warm) = self.segment_env(a);
+        let p = &self.lev.p;
+        let err = margin(ad.thetam).table;
+        let (below, above) = (ad.tv(p[a], self.cell[a]), ad.tv(p[a + 1], self.cell[a + 1]));
+        let mut warmest = below.max(above);
+        if p[a] >= 1000.0 {
+            warmest = warmest.max(virtual_temp(ad.thetam, 1000.0, ad.thetam));
+        }
+        (
+            weight * (warmest + err - env_cold).max(0.0),
+            weight * (below.min(above) - err - env_warm).min(0.0),
+        )
+    }
+
+    /// Most CAPE and most negative CIN of the part of segment `a` below the EL,
+    /// if `a` is the highest buoyant level.
+    ///
+    /// CAPE: the parcel is nowhere warmer than at level `a`. CIN: the EL is
+    /// where the straight line in pressure between the buoyancies of the two
+    /// levels (positive at `a`, not at `a + 1`) crosses zero, so the line is
+    /// positive below it. The parcel's virtual temperature is concave in
+    /// pressure (`parcel_is_concave_in_pressure`), hence not below its own
+    /// line. The environment's T is linear in ln p, which exceeds its line in p
+    /// by at most `ln(p1/p2) / 8 * (1 + ln(p1/p2))` of the difference between
+    /// the two levels, and its virtual temperature exceeds T by at most
+    /// `env_warm - max(T)`. No statement for layers thicker than [`MAX_DEPTH`].
+    fn el_part(&self, a: usize, ad: &Adiabat) -> (f64, f64) {
+        let (weight, env_cold, env_warm) = self.segment_env(a);
+        let l = &self.lev;
+        let err = margin(ad.thetam).table;
+        let warmest = if l.p[a] >= 1000.0 {
+            virtual_temp(ad.thetam, 1000.0, ad.thetam)
+        } else {
+            ad.tv(l.p[a], self.cell[a])
+        };
+        let depth = l.lnp[a] - l.lnp[a + 1];
+        if depth > MAX_DEPTH {
+            return (f64::INFINITY, f64::NEG_INFINITY);
+        }
+        let bend = (l.t[a] - l.t[a + 1]).abs() * depth * (1.0 + depth) / 8.0;
+        let moist = env_warm - l.t[a].max(l.t[a + 1]);
+        (
+            weight * (warmest + err - env_cold).max(0.0),
+            -weight * (bend + moist + margin(ad.thetam).concave),
+        )
+    }
+
+    /// Lift the parcel of level `k` as far as needed to know the sub-steps of
+    /// its moist ascent, left in `steps`. No level above `top` is buoyant.
+    /// `None` when none is at all, or CIN is below `cin_min` before the LCL:
+    /// not a parcel of the layer.
+    fn lift(&mut self, k: usize, top: usize, cin_min: f64) -> Option<Lifted> {
+        self.view_from(k);
+        let v = self.col.view(k);
         let (p0, t0, td0) = (v.p[0], v.t[0], v.td[0]);
         let base = parcel_base(p0, t0, td0);
         let start_idx = first_level_at_or_above(v.p, base.p_lcl);
         let (last_buoyant, el_p) =
-            last_buoyant_level(&v, &self.floor[k..], start_idx, &base, &mut self.tp)?;
+            last_buoyant_level(&v, start_idx, top + 1 - k, &base, &mut self.tv)?;
         let (dry, mut cur) = dry_cin(&v, p0, t0, td0, base.p_lcl, start_idx);
         if dry < cin_min {
             return None;
@@ -460,65 +845,159 @@ impl EffectiveColumnScratch {
             last_buoyant,
         })
     }
+
+    /// Stage 1 for the parcel of level `k`.
+    fn column_stage(&mut self, k: usize, cin_min: f64) -> ColumnStage {
+        let m = self.lev.p.len();
+        // The parcel's thetam without its LCL pressure: theta is the same at
+        // the parcel's level and at its LCL, so this differs from the value of
+        // `parcel_base` by rounding, which 1e-6 C covers.
+        let theta = (self.lev.t[k] + ZEROCNK) / self.lev.pwrp[k] - ZEROCNK;
+        let thetam = theta - wobf(theta) + wobf(lcltemp(self.lev.t[k], self.lev.td[k])) + 1.0e-6;
+        let row = (thetam - TAB_TH0) * TAB_TH_PER_K / NODE_ROWS as f64;
+        if !(row >= 0.0 && row < (NODES - 1) as f64) {
+            return ColumnStage::Open(m - 1);
+        }
+        let n = row as usize;
+
+        // The highest level at which it may be buoyant.
+        let warmer = self.node(n + 1);
+        let node_top = self.nodes[warmer].top;
+        if node_top < k as isize {
+            return ColumnStage::Out;
+        }
+        let adiabat = MoistTable::get().adiabat(thetam);
+        let top = self.highest_maybe_buoyant(adiabat.as_ref(), node_top as usize, k);
+        if top < 0 {
+            return ColumnStage::Out;
+        }
+        let top = top as usize;
+
+        self.view_from(k);
+        let v = self.col.view(k);
+        let (p0, t0, td0) = (v.p[0], v.t[0], v.td[0]);
+        let base = parcel_base(p0, t0, td0);
+        // Between the two nodes also as `parcel_base` has it.
+        if !(base.thetam >= node_thetam(n) && base.thetam <= node_thetam(n + 1)) {
+            return ColumnStage::Open(top);
+        }
+        let start_idx = first_level_at_or_above(v.p, base.p_lcl);
+        let (dry, _) = dry_cin(&v, p0, t0, td0, base.p_lcl, start_idx);
+        if dry < cin_min {
+            return ColumnStage::Out;
+        }
+        match self.column_bounds(k, top, &base, dry, n) {
+            Ok(b) => ColumnStage::Bounded(top, b),
+            Err(true) => ColumnStage::Out,
+            Err(false) => ColumnStage::Open(top),
+        }
+    }
+
+    /// The parcel of level `k` if it belongs to an effective layer.
+    fn parcel(&mut self, k: usize, cape_min: f64, cin_min: f64) -> Option<LayerParcel> {
+        let settled = |top: usize, b: &Bounds, from: Stage| LayerParcel {
+            k,
+            top,
+            cape_lo: b.cape_lo,
+            cape_hi: b.cape_hi,
+            from,
+        };
+
+        let top = match self.column_stage(k, cin_min) {
+            ColumnStage::Out => return None,
+            ColumnStage::Open(top) => top,
+            ColumnStage::Bounded(top, b) => match b.verdict(cape_min, cin_min) {
+                Verdict::Out => return None,
+                Verdict::In => return Some(settled(top, &b, Stage::Column)),
+                Verdict::Open => top,
+            },
+        };
+
+        let lifted = self.lift(k, top, cin_min)?;
+        if let Some(b) = self.own_bounds(&lifted) {
+            match b.verdict(cape_min, cin_min) {
+                Verdict::Out => return None,
+                Verdict::In => return Some(settled(top, &b, Stage::Parcel)),
+                Verdict::Open => {}
+            }
+        }
+
+        let (cape, cin) =
+            exact_sums(&self.steps, &mut self.tv, &lifted.base, lifted.dry_cin, cin_min);
+        let b = Bounds { cape_lo: cape, cape_hi: cape, cin_lo: cin, cin_hi: cin };
+        matches!(b.verdict(cape_min, cin_min), Verdict::In).then(|| settled(top, &b, Stage::Parcel))
+    }
+
+    /// Stage 2 for the ascent whose sub-steps are in `steps`.
+    fn own_bounds(&self, lifted: &Lifted) -> Option<Bounds> {
+        MoistTable::get()
+            .adiabat(lifted.base.thetam)
+            .and_then(|ad| ad.bounds(&self.steps, lifted.dry_cin))
+    }
+}
+
+/// Greatest `ln(p1 / p2)` of a layer for which `el_part` makes a statement.
+const MAX_DEPTH: f64 = 0.69;
+
+#[inline]
+fn node_thetam(n: usize) -> f64 {
+    TAB_TH0 + (n * NODE_ROWS) as f64 / TAB_TH_PER_K
+}
+
+/// The lowest level from which the column is regular up to its top: units as
+/// the bounds expect them (`cape_cin_core` converts Pa and K when it sees
+/// them), no missing value, and every level more than the 0.01 hPa above the
+/// last that the reference wants of a segment. In model output the lowest
+/// level can have a higher pressure than the surface, under a strong storm.
+fn regular_from(p: &[f64], t: &[f64], td: &[f64]) -> usize {
+    let regular = |i: usize| {
+        p[i] > 0.0
+            && p[i] <= 2000.0
+            && t[i] <= 150.0
+            && t[i].is_finite()
+            && td[i].is_finite()
+            && (i + 1 == p.len() || p[i + 1] < p[i] - 0.01)
+    };
+    (0..p.len()).rev().find(|&i| !regular(i)).map_or(0, |i| i + 1)
 }
 
 /// The effective inflow layer of a surface-first column (hPa, C): the first
 /// contiguous run of levels whose parcels have CAPE >= `cape_min` and CIN >=
 /// `cin_min`, exactly as lifting every one with `cape_cin_core_reference`
-/// finds it. The outer `None` means the column is not one this function
-/// handles (missing values, pressure not strictly decreasing, other units):
-/// the caller then uses the reference.
+/// finds it, `None` if there is none.
+///
+/// A parcel sees nothing below its own level, so the bounds serve every parcel
+/// from the lowest level up from which the column is regular
+/// ([`regular_from`]); the others are lifted with the general `cape_cin_core`.
 pub(crate) fn scan(
     ec: &mut EffectiveColumnScratch,
     p: &[f64],
     t: &[f64],
     td: &[f64],
+    h: &[f64],
     cape_min: f64,
     cin_min: f64,
-) -> Option<Option<LayerScan>> {
-    if !ec.load(p, t, td) {
-        return None;
-    }
-    let table = MoistTable::get();
+) -> Option<LayerScan> {
     let m = p.len();
+    let regular = regular_from(p, t, td);
+    if regular + 2 <= m {
+        ec.load(&p[regular..], &t[regular..], &td[regular..]);
+    }
+    // From here on level `k` of the column is level `k - regular` of `ec`.
     ec.layer.clear();
-
-    for k in 0..m - 1 {
-        // Stage 1. The parcel's thetam without its LCL pressure (theta is the
-        // same at the parcel's level and at its LCL; the difference to the
-        // value of `parcel_base` is rounding, far inside the 1e-6 taken off
-        // here), against every level from its own up.
-        let (tk, tdk) = (ec.lev.t[k], ec.lev.td[k]);
-        let theta = (tk + ZEROCNK) / ec.lev.pwrp[k] - ZEROCNK;
-        let thetam = theta - wobf(theta) + wobf(lcltemp(tk, tdk));
-        let hopeless = SATLIFT_THETAM.contains(&thetam) && thetam <= ec.floor_min[k] - 1.0e-6;
-
-        let parcel = if hopeless {
-            None
+    for k in 0..m.saturating_sub(1) {
+        let parcel = if k >= regular {
+            ec.parcel(k - regular, cape_min, cin_min).map(|q| LayerParcel { k, ..q })
         } else {
-            ec.lift(k, cin_min).and_then(|lifted| {
-                // Stage 2.
-                let b = table.bounds(&ec.steps, lifted.base.thetam, lifted.dry_cin);
-                if let Some(b) = b {
-                    if b.cape_hi < cape_min || b.cin_hi < cin_min {
-                        return None;
-                    }
-                    if b.cape_lo >= cape_min && b.cin_lo >= cin_min {
-                        return Some(LayerParcel {
-                            k,
-                            cape_lo: b.cape_lo,
-                            cape_hi: b.cape_hi,
-                        });
-                    }
-                }
-                // Stage 3.
-                let (cape, cin) =
-                    exact_sums(&ec.steps, &mut ec.tp, &lifted.base, lifted.dry_cin, cin_min);
-                (cape >= cape_min && cin >= cin_min).then_some(LayerParcel {
-                    k,
-                    cape_lo: cape,
-                    cape_hi: cape,
-                })
+            let (cape, cin, _, _) = cape_cin_core(
+                &p[k..], &t[k..], &td[k..], &h[k..], p[k], t[k], td[k], "sb", 100.0, 300.0, None,
+            );
+            (cape >= cape_min && cin >= cin_min).then_some(LayerParcel {
+                k,
+                top: 0,
+                cape_lo: cape,
+                cape_hi: cape,
+                from: Stage::General,
             })
         };
         match parcel {
@@ -527,15 +1006,26 @@ pub(crate) fn scan(
             None => {}
         }
     }
+    let (first, last) = (*ec.layer.first()?, *ec.layer.last()?);
 
-    let (Some(first), Some(last)) = (ec.layer.first().copied(), ec.layer.last().copied()) else {
-        return Some(None);
-    };
+    // The largest CAPE. No parcel whose upper bound is below another's lower
+    // bound can hold it; tighten the bounds of those that can, highest first.
+    let mut best_lo = ec.layer.iter().fold(f64::NEG_INFINITY, |a, q| a.max(q.cape_lo));
+    while let Some(i) = (0..ec.layer.len())
+        .filter(|&i| ec.layer[i].from == Stage::Column && ec.layer[i].cape_hi >= best_lo)
+        .max_by(|&i, &j| ec.layer[i].cape_hi.total_cmp(&ec.layer[j].cape_hi))
+    {
+        let q = ec.layer[i];
+        if let Some(b) = ec.lift(q.k - regular, q.top, cin_min).and_then(|l| ec.own_bounds(&l)) {
+            ec.layer[i].cape_lo = b.cape_lo;
+            ec.layer[i].cape_hi = b.cape_hi;
+            best_lo = best_lo.max(b.cape_lo);
+        }
+        ec.layer[i].from = Stage::Parcel;
+    }
 
-    // The largest CAPE: exact ascents of the parcels whose upper bound reaches
-    // the best lower bound (no other can hold the maximum), the first level
-    // winning a tie as in the reference.
-    let best_lo = ec.layer.iter().fold(f64::NEG_INFINITY, |a, q| a.max(q.cape_lo));
+    // Lift what is left exactly; the first level wins a tie, as in the
+    // reference.
     let mut mu_cape = 0.0_f64;
     let mut mu = first.k;
     let mut mu_el = None;
@@ -544,22 +1034,27 @@ pub(crate) fn scan(
         if q.cape_hi < best_lo {
             continue;
         }
-        let lifted = ec.lift(q.k, cin_min).expect("a parcel of the layer is buoyant");
-        let (cape, _) = exact_sums(&ec.steps, &mut ec.tp, &lifted.base, lifted.dry_cin, cin_min);
+        let (cape, el) = if q.from == Stage::General {
+            (q.cape_lo, None)
+        } else {
+            let k = q.k - regular;
+            let lifted = ec.lift(k, q.top, cin_min).expect("a parcel of the layer is buoyant");
+            let (cape, _) =
+                exact_sums(&ec.steps, &mut ec.tv, &lifted.base, lifted.dry_cin, cin_min);
+            (cape, el_of(ec, &lifted, k, &td[q.k..]))
+        };
         if cape > mu_cape {
-            mu_cape = cape;
-            mu = q.k;
-            mu_el = el_of(ec, &lifted, q.k, td);
+            (mu_cape, mu, mu_el) = (cape, q.k, el);
         }
     }
 
-    Some(Some(LayerScan {
+    Some(LayerScan {
         base: first.k,
         top: last.k,
         mu,
         mu_cape,
         mu_el,
-    }))
+    })
 }
 
 /// What `super::thermo::el` returns for the profile from level `k` up, read
@@ -570,11 +1065,230 @@ pub(crate) fn scan(
 /// which the clamp acts is left to it, as is a parcel buoyant at the top).
 fn el_of(ec: &EffectiveColumnScratch, lifted: &Lifted, k: usize, td: &[f64]) -> Option<Option<f64>> {
     let profile_len = ec.col.p.len() - k;
-    if lifted.last_buoyant == profile_len - 1 || td.iter().zip(&ec.lev.t).any(|(td, t)| td > t) {
+    if lifted.last_buoyant == profile_len - 1 || td.iter().zip(&ec.lev.t[k..]).any(|(td, t)| td > t) {
         return None;
     }
     let s = lifted.last_buoyant;
     // Index 1 of the parcel's profile is level k.
     let above_parcel = s >= 2 && ec.lev.p[k + s - 1] <= lifted.base.p_lcl;
     Some(above_parcel.then_some(lifted.el_p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::met::thermo::cape_cin_core_reference;
+
+    fn exact_tv(p: f64, thetam: f64) -> f64 {
+        let t = satlift(p, thetam);
+        virtual_temp(t, p, t)
+    }
+
+    /// Deterministic numbers in [0, 1).
+    fn random(seed: u64) -> impl FnMut() -> f64 {
+        let mut state = seed;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    #[test]
+    fn moist_table_error_is_below_the_margin() {
+        let table = MoistTable::get();
+        let mut rnd = random(1);
+        for j in 0..TAB_NTH - 1 {
+            let mut worst = 0.0_f64;
+            for i in 0..TAB_NPW - 1 {
+                // the middle of the cell and two random places
+                for s in 0..3 {
+                    let (x, y) = if s == 0 { (0.5, 0.5) } else { (rnd(), rnd()) };
+                    let thetam = TAB_TH0 + (j as f64 + y) / TAB_TH_PER_K;
+                    let pwrp = TAB_PW0 + (i as f64 + x) / TAB_PW_PER_UNIT;
+                    let p = 1000.0 * pwrp.powf(1.0 / ROCP);
+                    let got = table.adiabat(thetam).unwrap().tv(p, cell(p, pwrp));
+                    let miss = (got - exact_tv(p, thetam)).abs();
+                    assert!(miss.is_finite());
+                    worst = worst.max(miss);
+                }
+            }
+            let thetam = TAB_TH0 + j as f64 / TAB_TH_PER_K;
+            assert!(worst < 0.5 * margin(thetam).table, "thetam {thetam}: {worst}");
+        }
+    }
+
+    #[test]
+    fn moist_table_increases_with_thetam_and_pressure() {
+        let table = MoistTable::get();
+        for j in 0..TAB_NTH {
+            let row = table.row(j);
+            assert!(row.windows(2).all(|w| w[0] < w[1]), "row {j}");
+            if j > 0 {
+                assert!(row.iter().zip(table.row(j - 1)).all(|(a, b)| a > b), "row {j}");
+            }
+        }
+        // Where the table is not used: 1000 hPa and more.
+        for j in 0..TAB_NTH {
+            let thetam = TAB_TH0 + j as f64 / TAB_TH_PER_K;
+            let at_1000 = virtual_temp(thetam, 1000.0, thetam);
+            for p in [1000.5, 1010.0, 1040.0, 1080.0] {
+                assert!(virtual_temp(thetam, p, thetam) <= at_1000);
+                assert!(virtual_temp(thetam, p, thetam) < virtual_temp(thetam + 0.25, p, thetam + 0.25));
+            }
+        }
+    }
+
+    #[test]
+    fn node_error_is_below_the_margin() {
+        let table = MoistTable::get();
+        let mut rnd = random(2);
+        for n in 0..NODES - 1 {
+            let (cooler, warmer) = (node_thetam(n), node_thetam(n + 1));
+            let (lo, hi) = (table.adiabat(cooler).unwrap(), table.row((n + 1) * NODE_ROWS));
+            let mut worst = 0.0_f64;
+            for i in 0..4 * TAB_NPW {
+                let p = if i < 3 * TAB_NPW {
+                    let pwrp = TAB_PW0 + (1.0 - TAB_PW0) * (i as f64 + rnd()) / (3 * TAB_NPW) as f64;
+                    1000.0 * pwrp.powf(1.0 / ROCP)
+                } else {
+                    1000.0 + 100.0 * rnd()
+                };
+                let y = if i % 2 == 0 { 0.5 } else { rnd() };
+                let thetam = cooler + y * (warmer - cooler);
+                let c = cell(p, (p / 1000.0).powf(ROCP));
+                // both ends as `sum_node` has them
+                let (a, b) = if p >= 1000.0 {
+                    (virtual_temp(cooler, p, cooler), virtual_temp(warmer, p, warmer))
+                } else {
+                    let k = c.i as usize;
+                    if k >= TAB_NPW - 1 {
+                        continue;
+                    }
+                    (lo.tv(p, c), hi[k] as f64 + c.x as f64 * (hi[k + 1] as f64 - hi[k] as f64))
+                };
+                worst = worst.max((a + y * (b - a) - exact_tv(p, thetam)).abs());
+            }
+            assert!(worst < 0.5 * margin(warmer).node, "thetam {cooler}: {worst}");
+        }
+    }
+
+    #[test]
+    fn parcel_is_concave_in_pressure() {
+        let mut rnd = random(3);
+        for i in 0..200_000 {
+            let thetam = TAB_TH0 + 115.0 * rnd();
+            let below = 1080.0 * (4.0_f64 / 1080.0).powf(rnd());
+            // mostly layers as thin as a model's
+            let depth = if i % 4 == 0 { MAX_DEPTH } else { 0.15 } * rnd();
+            let above = below * (-depth).exp();
+            let part = rnd();
+            let p = above + part * (below - above);
+            let line = part * exact_tv(below, thetam) + (1.0 - part) * exact_tv(above, thetam);
+            let miss = line - exact_tv(p, thetam);
+            assert!(miss < 0.5 * margin(thetam).concave, "{thetam} {below} {above} {p}: {miss}");
+        }
+    }
+
+    #[test]
+    fn temperature_bend_is_below_its_bound() {
+        // ln p against its straight line in p, over a layer of each depth
+        for d in 1..=69 {
+            let depth = d as f64 / 100.0;
+            let above = 1.0;
+            let below = depth.exp();
+            let most = (0..=1000)
+                .map(|i| {
+                    let part = i as f64 / 1000.0;
+                    let p: f64 = above + part * (below - above);
+                    p.ln() / depth - part
+                })
+                .fold(0.0_f64, f64::max);
+            assert!(most > 0.0 && most <= depth * (1.0 + depth) / 8.0, "{depth}: {most}");
+        }
+    }
+
+    /// Soundings of every kind the bounds have to cope with: cold and warm,
+    /// dry, moist and saturated, inversions, thin and thick layers.
+    fn sounding(rnd: &mut impl FnMut() -> f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let levels = 20 + (60.0 * rnd()) as usize;
+        let top = 10.0 + 90.0 * rnd();
+        let mut p = vec![850.0 + 200.0 * rnd()];
+        let mut t = vec![-35.0 + 75.0 * rnd()];
+        let humid = rnd();
+        let mut td = vec![t[0] - 20.0 * (1.0 - humid) * rnd()];
+        let step = (p[0] / top).ln() / levels as f64;
+        let lapse = 0.15 + 0.17 * rnd();
+        let (inversion, tropopause) = (0.4 * rnd(), 0.65 + 0.2 * rnd());
+        for k in 1..=levels {
+            let x = k as f64 / levels as f64;
+            let dlnp = step * (0.5 + rnd());
+            p.push(p[k - 1] * (-dlnp).exp());
+            let gradient = if x > tropopause {
+                -0.02
+            } else if (x - inversion).abs() < 0.05 {
+                -0.2 * rnd()
+            } else {
+                lapse * (0.8 + 0.4 * rnd())
+            };
+            // dT = gradient * T * dlnp
+            t.push(t[k - 1] - gradient * (t[k - 1] + ZEROCNK) * dlnp);
+            let depression = if rnd() < 0.2 { 0.0 } else { 30.0 * (1.0 - humid) * rnd() };
+            td.push(t[k] - depression);
+        }
+        (p, t, td)
+    }
+
+    /// Every bound of every parcel of 3,000 soundings against the CAPE and CIN
+    /// of the reference.
+    #[test]
+    fn bounds_enclose_every_parcel() {
+        let mut rnd = random(4);
+        let mut ec = EffectiveColumnScratch::default();
+        let (mut by_column, mut by_parcel, mut never_buoyant) = (0, 0, 0);
+        for _ in 0..3_000 {
+            let (p, t, td) = sounding(&mut rnd);
+            let h: Vec<f64> = p.iter().map(|pk| 8000.0 * (p[0] / pk).ln()).collect();
+            if regular_from(&p, &t, &td) > 0 {
+                continue;
+            }
+            ec.load(&p, &t, &td);
+            for k in 0..p.len() - 1 {
+                let (cape, cin, _, _) = cape_cin_core_reference(
+                    &p[k..], &t[k..], &td[k..], &h[k..], p[k], t[k], td[k], "sb", 100.0, 300.0, None,
+                );
+                let top = match ec.column_stage(k, f64::NEG_INFINITY) {
+                    ColumnStage::Out => {
+                        assert_eq!(cape, 0.0, "level {k} of {p:?} {t:?} {td:?}");
+                        never_buoyant += 1;
+                        continue;
+                    }
+                    ColumnStage::Bounded(top, b) => {
+                        // A parcel with no buoyant level has CIN 0 there.
+                        assert!(
+                            b.cape_lo <= cape
+                                && cape <= b.cape_hi
+                                && (cape == 0.0 || (b.cin_lo <= cin && cin <= b.cin_hi)),
+                            "level {k}: {b:?}, {cape} {cin}, {p:?} {t:?} {td:?}"
+                        );
+                        by_column += 1;
+                        top
+                    }
+                    ColumnStage::Open(top) => top,
+                };
+                let Some(lifted) = ec.lift(k, top, f64::NEG_INFINITY) else {
+                    assert_eq!(cape, 0.0);
+                    continue;
+                };
+                if let Some(b) = ec.own_bounds(&lifted) {
+                    assert!(b.cape_lo <= cape && cape <= b.cape_hi, "level {k}: {b:?} {cape}");
+                    assert!(b.cin_lo <= cin && cin <= b.cin_hi, "level {k}: {b:?} {cin}");
+                    by_parcel += 1;
+                }
+            }
+        }
+        eprintln!("bounded by column {by_column}, by parcel {by_parcel}, out {never_buoyant}");
+        assert!(by_column > 5_000 && by_parcel > 5_000 && never_buoyant > 5_000);
+    }
 }

@@ -555,27 +555,37 @@ pub(super) struct SubStep {
     pub ln12: f64,
 }
 
-/// Interior moist sub-steps shared by every parcel of one column: a segment that
-/// starts at model level `a` and ends at the next model level (not clamped to
-/// the parcel's EL) has the same sub-step pressures, environment and log ratios
-/// whatever the parcel. Keyed by the absolute level index.
+/// Interior moist sub-steps shared by every parcel of one column: a segment
+/// from one model level to the next (not clamped to the parcel's EL) has the
+/// same sub-step pressures, environment and log ratios whatever the parcel.
+/// For columns whose levels are all more than 0.01 hPa apart, so that a segment
+/// always ends at the next level.
 #[derive(Default)]
 pub(super) struct SegmentCache {
-    filled: Vec<bool>,
-    start: Vec<usize>,
-    len: Vec<usize>,
+    /// `(start, end)` in `steps` by level, `(0, 0)` until asked for.
+    span: Vec<(u32, u32)>,
     steps: Vec<SubStep>,
 }
 
 impl SegmentCache {
     pub(super) fn reset(&mut self, levels: usize) {
-        self.filled.clear();
-        self.filled.resize(levels, false);
-        self.start.clear();
-        self.start.resize(levels, 0);
-        self.len.clear();
-        self.len.resize(levels, 0);
+        self.span.clear();
+        self.span.resize(levels, (0, 0));
         self.steps.clear();
+    }
+
+    /// Sub-steps of the segment above level `a`, which is index `s` of `v`.
+    #[inline]
+    pub(super) fn segment(&mut self, v: &ParcelView, s: usize, a: usize) -> &[SubStep] {
+        let (mut start, mut end) = self.span[a];
+        if end == 0 {
+            start = self.steps.len() as u32;
+            let mut cur = s;
+            segment_steps(v, v.p[s], v.p[s + 1], &mut cur, &mut self.steps);
+            end = self.steps.len() as u32;
+            self.span[a] = (start, end);
+        }
+        &self.steps[start as usize..end as usize]
     }
 }
 
@@ -708,14 +718,7 @@ pub(super) fn moist_steps(
 
         if let (false, Some(s), Some((seg, k))) = (clamped, curr_level, cache.as_mut()) {
             if s >= 1 {
-                let a = *k + s - 1;
-                if !seg.filled[a] {
-                    seg.start[a] = seg.steps.len();
-                    segment_steps(v, curr_p, target_p, &mut 0, &mut seg.steps);
-                    seg.len[a] = seg.steps.len() - seg.start[a];
-                    seg.filled[a] = true;
-                }
-                steps.extend_from_slice(&seg.steps[seg.start[a]..][..seg.len[a]]);
+                steps.extend_from_slice(seg.segment(v, s, *k + s - 1));
                 curr_p = target_p;
                 curr_level = Some(idx);
                 continue;
@@ -790,19 +793,17 @@ fn parcel_ascent(
         tv_parc - sc.tv_env[j]
     };
     let count = n.saturating_sub(start_idx);
-    satlift_many(
+    moist_tv_many(
         count,
         |j| (p_prof[start_idx + j], sc.pwrp[start_idx + j]),
         thetam,
         wtm,
-        &mut bufs.tp,
+        &mut bufs.tv,
     );
     bufs.b.clear();
     for j in 0..count {
         let i = start_idx + j;
-        let t_parc = bufs.tp[j];
-        let tv_parc = virtual_temp(t_parc, p_prof[i], t_parc);
-        bufs.b.push(tv_parc - sc.tv_env[i]);
+        bufs.b.push(bufs.tv[j] - sc.tv_env[i]);
     }
 
     for i in start_idx..n {
@@ -884,9 +885,8 @@ fn parcel_ascent(
     moist_steps(&v, p_lcl, p_top_limit, &mut cur, None, &mut bufs.steps);
 
     let steps = &bufs.steps;
-    satlift_many(steps.len(), |j| (steps[j].p_mid, steps[j].pwrp), thetam, wtm, &mut bufs.tp);
-    for (st, &t_parc) in steps.iter().zip(bufs.tp.iter()) {
-        let tv_parc = virtual_temp(t_parc, st.p_mid, t_parc);
+    moist_tv_many(steps.len(), |j| (steps[j].p_mid, steps[j].pwrp), thetam, wtm, &mut bufs.tv);
+    for (st, &tv_parc) in steps.iter().zip(bufs.tv.iter()) {
         let val = RD * (tv_parc - st.tv_env) * st.ln12;
         if val > 0.0 {
             total_cape += val;
@@ -898,61 +898,111 @@ fn parcel_ascent(
     (total_cape, total_cin, h_lcl, h_lfc)
 }
 
-/// Lanes of [`satlift_lanes`].
-const LANES: usize = 4;
-
-/// [`satlift_pw`] for `LANES` independent pressures at once, so the CPU can
-/// overlap their Newton iterations. Every lane does exactly the arithmetic of
+/// `virtual_temp(t, p, t)` of the saturated parcel, `t = satlift_pw(p, pwrp,
+/// thetam, wtm)`, for `L` independent pressures at once, so the CPU can overlap
+/// their Newton iterations. Every lane does exactly the arithmetic of
 /// `satlift_pw`: it stops updating at the first iteration whose start finds
 /// |e1| < 0.001 (as the `break` there), never runs more than 7 updates, and a
-/// lane with p >= 1000 returns `thetam`. Work done for a lane after it stopped
+/// lane with p >= 1000 takes `thetam`. Work done for a lane after it stopped
 /// is discarded.
-#[inline]
-fn satlift_lanes(p: &[f64; LANES], pwrp: &[f64; LANES], thetam: f64, wtm: f64) -> [f64; LANES] {
-    let mut t1 = [0.0_f64; LANES];
-    let mut e1 = [0.0_f64; LANES];
-    let mut rate = [1.0_f64; LANES];
-    let mut done = [false; LANES];
-    for l in 0..LANES {
+#[inline(always)]
+fn moist_tv_lanes<const L: usize>(p: &[f64; L], pwrp: &[f64; L], thetam: f64, wtm: f64) -> [f64; L] {
+    let mut t1 = [0.0_f64; L];
+    let mut e1 = [0.0_f64; L];
+    let mut rate = [1.0_f64; L];
+    let mut done = [0_u64; L];
+    for l in 0..L {
         t1[l] = (thetam + ZEROCNK) * pwrp[l] - ZEROCNK;
-        e1[l] = wobf(t1[l]) - wtm;
+        e1[l] = wobf_both(t1[l]) - wtm;
     }
     for _ in 0..7 {
-        let mut all = true;
-        for l in 0..LANES {
-            done[l] = done[l] || e1[l].abs() < 0.001;
-            all &= done[l];
+        let mut running = 0_u64;
+        for l in 0..L {
+            done[l] |= (e1[l].abs() < 0.001) as u64;
+            running += 1 - done[l];
         }
-        if all {
+        if running == 0 {
             break;
         }
-        for l in 0..LANES {
+        for l in 0..L {
             let t2 = t1[l] - (e1[l] * rate[l]);
             let mut e2 = (t2 + ZEROCNK) / pwrp[l] - ZEROCNK;
-            e2 += wobf(t2) - wobf(e2) - thetam;
+            e2 += wobf_both(t2) - wobf_both(e2) - thetam;
             let r = (t2 - t1[l]) / (e2 - e1[l]);
-            if !done[l] {
-                t1[l] = t2;
-                e1[l] = e2;
-                rate[l] = r;
-            }
+            let keep = done[l] != 0;
+            t1[l] = if keep { t1[l] } else { t2 };
+            e1[l] = if keep { e1[l] } else { e2 };
+            rate[l] = if keep { rate[l] } else { r };
         }
     }
-    let mut out = [0.0_f64; LANES];
-    for l in 0..LANES {
-        out[l] = if p[l] >= 1000.0 {
-            thetam
-        } else {
-            t1[l] - e1[l] * rate[l]
-        };
+    let mut out = [0.0_f64; L];
+    for l in 0..L {
+        let t = t1[l] - e1[l] * rate[l];
+        let t = if p[l] >= 1000.0 { thetam } else { t };
+        out[l] = virtual_temp(t, p[l], t);
     }
     out
 }
 
-/// `out[j] = satlift_pw(p_j, pwrp_j, thetam, wtm)` for `(p_j, pwrp_j) = get(j)`,
-/// `j < count`, computed `LANES` at a time.
+/// [`wobf`] with both of its polynomials evaluated and the right one selected,
+/// which a vector unit can do for several values at once. Same value.
+#[inline(always)]
+fn wobf_both(t: f64) -> f64 {
+    let t = t - 20.0;
+    let npol = 1.0
+        + t * (-8.841660499999999e-3
+            + t * (1.4714143e-4
+                + t * (-9.671989000000001e-7 + t * (-3.2607217e-8 + t * (-3.8598073e-10)))));
+    let cold = 15.13 / (npol * npol * npol * npol);
+    let ppol = t
+        * (4.9618922e-07
+            + t * (-6.1059365e-09
+                + t * (3.9401551e-11 + t * (-1.2588129e-13 + t * (1.6688280e-16)))));
+    let ppol = 1.0 + t * (3.6182989e-03 + t * (-1.3603273e-05 + ppol));
+    let warm = (29.93 / (ppol * ppol * ppol * ppol)) + (0.96 * t) - 14.8;
+    if t <= 0.0 {
+        cold
+    } else {
+        warm
+    }
+}
+
+/// `out[j]` = the saturated parcel's virtual temperature at `(p_j, pwrp_j) =
+/// get(j)`, `j < count`: `virtual_temp(t, p_j, t)` with `t = satlift(p_j,
+/// thetam)`, bit for bit. AVX2 is used where the CPU has it; it changes the
+/// number of values per instruction, not any operation (no fused
+/// multiply-add).
 #[inline]
-pub(super) fn satlift_many<F: Fn(usize) -> (f64, f64)>(
+pub(super) fn moist_tv_many<F: Fn(usize) -> (f64, f64)>(
+    count: usize,
+    get: F,
+    thetam: f64,
+    wtm: f64,
+    out: &mut Vec<f64>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        unsafe fn avx2<F: Fn(usize) -> (f64, f64)>(
+            count: usize,
+            get: F,
+            thetam: f64,
+            wtm: f64,
+            out: &mut Vec<f64>,
+        ) {
+            moist_tv_groups::<8, F>(count, get, thetam, wtm, out)
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has AVX2.
+            unsafe { avx2(count, get, thetam, wtm, out) };
+            return;
+        }
+    }
+    moist_tv_groups::<4, F>(count, get, thetam, wtm, out)
+}
+
+#[inline(always)]
+fn moist_tv_groups<const L: usize, F: Fn(usize) -> (f64, f64)>(
     count: usize,
     get: F,
     thetam: f64,
@@ -962,21 +1012,14 @@ pub(super) fn satlift_many<F: Fn(usize) -> (f64, f64)>(
     out.clear();
     let mut i = 0;
     while i < count {
-        let mut p = [0.0_f64; LANES];
-        let mut pw = [0.0_f64; LANES];
-        for l in 0..LANES {
-            let j = if i + l < count { i + l } else { count - 1 };
-            let (a, b) = get(j);
-            p[l] = a;
-            pw[l] = b;
+        let mut p = [0.0_f64; L];
+        let mut pw = [0.0_f64; L];
+        for l in 0..L {
+            (p[l], pw[l]) = get((i + l).min(count - 1));
         }
-        let r = satlift_lanes(&p, &pw, thetam, wtm);
-        for l in 0..LANES {
-            if i + l < count {
-                out.push(r[l]);
-            }
-        }
-        i += LANES;
+        let r = moist_tv_lanes(&p, &pw, thetam, wtm);
+        out.extend_from_slice(&r[..L.min(count - i)]);
+        i += L;
     }
 }
 
@@ -984,7 +1027,8 @@ pub(super) fn satlift_many<F: Fn(usize) -> (f64, f64)>(
 #[derive(Default)]
 struct AscentBufs {
     b: Vec<f64>,
-    tp: Vec<f64>,
+    /// Parcel virtual temperatures.
+    tv: Vec<f64>,
     steps: Vec<SubStep>,
 }
 
