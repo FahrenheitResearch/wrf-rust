@@ -359,8 +359,8 @@ struct ParcelScratch {
     pwrp: Vec<f64>,
     /// `virtual_temp(t[i], p[i], td[i])`
     tv_env: Vec<f64>,
-    /// `p` is non-increasing with no NaN (cursor bracket search is exact).
-    mono: bool,
+    /// No pressure is NaN (cursor bracket search is exact).
+    no_nan: bool,
 }
 
 impl ParcelScratch {
@@ -372,7 +372,7 @@ impl ParcelScratch {
             lnp: &self.lnp,
             pwrp: &self.pwrp,
             tv_env: &self.tv_env,
-            mono: self.mono,
+            no_nan: self.no_nan,
         }
     }
 
@@ -397,7 +397,7 @@ impl ParcelScratch {
             self.pwrp.push((p / 1000.0_f64).powf(ROCP));
             self.tv_env.push(virtual_temp(self.t[i], p, self.td[i]));
         }
-        self.mono = (0..n.saturating_sub(1)).all(|i| self.p[i] >= self.p[i + 1]);
+        self.no_nan = self.p.iter().all(|p| !p.is_nan());
     }
 }
 
@@ -512,17 +512,22 @@ pub(super) struct ParcelView<'a> {
     pub pwrp: &'a [f64],
     /// `virtual_temp(t[i], p[i], td[i])`
     pub tv_env: &'a [f64],
-    /// `p` is non-increasing with no NaN (cursor bracket search is exact).
-    pub mono: bool,
+    /// No pressure is NaN (cursor bracket search is exact).
+    pub no_nan: bool,
 }
 
-/// [`get_env_at_pres`] on the parcel's profile. When the profile is
-/// non-increasing without NaN, the search starts at `cur` if no earlier bracket
-/// can hold `x` (x < p[cur]), which finds the same first bracket; the logs of
-/// the model levels come from the table (same values).
+/// [`get_env_at_pres`] on the parcel's profile, for one ascent's pressures `x`
+/// in turn, none above the one before it. The logs of the model levels come
+/// from the table (same values).
+///
+/// The search starts at `cur`, the bracket of an earlier `x`. No bracket below
+/// that one can hold a lower `x`, whether or not pressure falls from every
+/// level to the next: the first bracket of an `x` not above `p[0]` ends at the
+/// first level with a pressure of `x` or less, so all levels up to `cur` have
+/// a pressure of at least the earlier `x`.
 #[inline]
 fn env_at(v: &ParcelView, x: f64, cur: &mut usize) -> (f64, f64) {
-    if !v.mono {
+    if !(v.no_nan && x <= v.p[0]) {
         return get_env_at_pres(x, v.p, v.t, v.td);
     }
     let p = v.p;
@@ -555,11 +560,12 @@ pub(super) struct SubStep {
     pub ln12: f64,
 }
 
-/// Interior moist sub-steps shared by every parcel of one column: a segment
-/// from one model level to the next (not clamped to the parcel's EL) has the
-/// same sub-step pressures, environment and log ratios whatever the parcel.
-/// For columns whose levels are all more than 0.01 hPa apart, so that a segment
-/// always ends at the next level.
+/// Interior moist sub-steps shared by every parcel of one column. A segment of
+/// the ascent goes from a model level to the next one with a pressure more than
+/// 0.01 hPa lower. Not clamped to the parcel's EL, it has the same sub-step
+/// pressures, environment and log ratios whatever the parcel: all levels the
+/// parcel has passed have a higher pressure than the one the segment starts
+/// from, so the environment comes from the levels after that.
 #[derive(Default)]
 pub(super) struct SegmentCache {
     /// `(start, end)` in `steps` by level, `(0, 0)` until asked for.
@@ -574,14 +580,21 @@ impl SegmentCache {
         self.steps.clear();
     }
 
-    /// Sub-steps of the segment above level `a`, which is index `s` of `v`.
+    /// Sub-steps of the segment above level `a`, which is index `s` of `v` and
+    /// ends at index `next`.
     #[inline]
-    pub(super) fn segment(&mut self, v: &ParcelView, s: usize, a: usize) -> &[SubStep] {
+    pub(super) fn segment(
+        &mut self,
+        v: &ParcelView,
+        s: usize,
+        next: usize,
+        a: usize,
+    ) -> &[SubStep] {
         let (mut start, mut end) = self.span[a];
         if end == 0 {
             start = self.steps.len() as u32;
             let mut cur = s;
-            segment_steps(v, v.p[s], v.p[s + 1], &mut cur, &mut self.steps);
+            segment_steps(v, v.p[s], v.p[next], &mut cur, &mut self.steps);
             end = self.steps.len() as u32;
             self.span[a] = (start, end);
         }
@@ -679,9 +692,9 @@ pub(super) fn dry_cin(
 
 /// The sub-steps of the moist ascent from the LCL to `p_top_limit`, in the
 /// order of the reference: pressures, environment and log ratios. `cache =
-/// Some((cache, k))`: the profile is `[level k] ++ levels k..` of a strictly
-/// decreasing column, so index `s >= 1` is absolute level `k + s - 1`, and
-/// interior segments come from the column's cache.
+/// Some((cache, k))`: the profile is `[level k] ++ levels k..` of a column, so
+/// index `s >= 1` is absolute level `k + s - 1`, and interior segments come
+/// from the column's cache.
 pub(super) fn moist_steps(
     v: &ParcelView,
     p_lcl: f64,
@@ -718,7 +731,7 @@ pub(super) fn moist_steps(
 
         if let (false, Some(s), Some((seg, k))) = (clamped, curr_level, cache.as_mut()) {
             if s >= 1 {
-                steps.extend_from_slice(seg.segment(v, s, *k + s - 1));
+                steps.extend_from_slice(seg.segment(v, s, idx, *k + s - 1));
                 curr_p = target_p;
                 curr_level = Some(idx);
                 continue;

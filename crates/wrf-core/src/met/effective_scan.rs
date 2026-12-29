@@ -28,6 +28,14 @@
 //! pressure; between two nodes a parcel is within [`Margin::node`] of a
 //! straight line in `thetam`; between two levels it is at most
 //! [`Margin::concave`] below a straight line in pressure.
+//!
+//! Pressure need not fall from every level to the next: the lowest level can
+//! have a higher pressure than the surface (under a strong storm), and in an
+//! interpolated state pressure can rise with height at some levels. The ascent
+//! then stops only at levels that are more than 0.01 hPa below the last one it
+//! stopped at. That chain of levels, [`Levels::next`], takes the place of "the
+//! next level" everywhere here; in a column in which pressure falls throughout
+//! the two are the same.
 
 use std::sync::OnceLock;
 
@@ -249,7 +257,7 @@ const NODE_ROWS: usize = 4;
 const NODES: usize = (TAB_NTH - 1) / NODE_ROWS + 1;
 
 /// The buoyant energy of the column along one fixed moist adiabat, a row of the
-/// table. "Segment `a`" is the layer between levels `a` and `a + 1`.
+/// table. "Segment `a`" is the layer between the levels `a` and `next[a]`.
 #[derive(Default)]
 struct Node {
     /// Highest level at which a parcel on this adiabat, or a cooler one, may
@@ -260,8 +268,9 @@ struct Node {
     mixed_with_next: bool,
     /// `RD * (tv_parc - tv_env) * ln12` (J/kg) of every sub-step of the strip.
     energy: Vec<f64>,
-    /// Sums of its positive and negative parts from the strip's first segment
-    /// up to each level.
+    /// Sums of its positive and negative parts from each level along the chain
+    /// to the strip's end. The sum between two levels of one chain is their
+    /// difference.
     cape: Vec<f64>,
     cin: Vec<f64>,
     /// The same sum of `min(|energy here|, |energy of the next node|)` over the
@@ -269,8 +278,8 @@ struct Node {
     mixed: Vec<f64>,
 }
 
-/// The sub-steps of the segments `first..end` of a column, in order, with
-/// their positions in the table's rows.
+/// The sub-steps of the segments of the levels `first..end` of a column, in
+/// order, with their positions in the table's rows. All chains go through `end`.
 #[derive(Default)]
 struct Strip {
     first: usize,
@@ -385,6 +394,7 @@ pub(crate) struct EffectiveColumnScratch {
     col: Levels,
     /// Slots `..=touched` of `col` have been overwritten.
     touched: usize,
+    chain: Chain,
     /// Table position of every level.
     cell: Vec<Cell>,
     seg: SegmentCache,
@@ -408,6 +418,48 @@ struct Levels {
     tv_env: Vec<f64>,
 }
 
+/// Where an ascent goes from each level of a column.
+#[derive(Default)]
+struct Chain {
+    /// The first level above with a pressure more than 0.01 hPa lower, the
+    /// number of levels if there is none.
+    next: Vec<usize>,
+    /// Whether every ascent from below stops at the level: its pressure is more
+    /// than 0.01 hPa lower than any below it.
+    on_every: Vec<bool>,
+    /// `next[a] == a + 1` for every level but the last.
+    straight: bool,
+}
+
+impl Chain {
+    fn load(&mut self, p: &[f64]) {
+        let m = p.len();
+        self.next.clear();
+        self.next
+            .extend((0..m).map(|a| (a + 1..m).find(|&b| p[b] < p[a] - 0.01).unwrap_or(m)));
+        self.on_every.clear();
+        let mut lowest = f64::INFINITY;
+        for &pk in p {
+            self.on_every.push(pk < lowest - 0.01);
+            lowest = lowest.min(pk);
+        }
+        self.straight = self.next[..m - 1].iter().enumerate().all(|(a, &b)| b == a + 1);
+    }
+
+    /// The last level on the way from level `a` whose pressure is not below
+    /// `lowest`, `None` if `a` itself is.
+    fn last_not_below(&self, p: &[f64], a: usize, lowest: f64) -> Option<usize> {
+        if p[a] < lowest {
+            return None;
+        }
+        let mut c = a;
+        while self.next[c] < p.len() && p[self.next[c]] >= lowest {
+            c = self.next[c];
+        }
+        Some(c)
+    }
+}
+
 impl Levels {
     fn arrays(&mut self) -> [&mut Vec<f64>; 6] {
         [
@@ -428,7 +480,7 @@ impl Levels {
             lnp: &self.lnp[k..],
             pwrp: &self.pwrp[k..],
             tv_env: &self.tv_env[k..],
-            mono: true,
+            no_nan: true,
         }
     }
 }
@@ -439,8 +491,8 @@ enum Stage {
     Column,
     /// The parcel's own bounds, or its exact CAPE.
     Parcel,
-    /// Exact CAPE from the general ascent: the parcel is below an irregular
-    /// level.
+    /// Exact CAPE from the general ascent: the parcel is below a level with a
+    /// missing value.
     General,
 }
 
@@ -490,7 +542,7 @@ struct Lifted {
 }
 
 impl EffectiveColumnScratch {
-    /// Load a column of at least two levels that [`regular_from`] accepts.
+    /// Load a column of at least two levels that [`usable_from`] accepts.
     fn load(&mut self, p: &[f64], t: &[f64], td: &[f64]) {
         let m = p.len();
         for a in self.lev.arrays().into_iter().chain(self.col.arrays()) {
@@ -512,6 +564,7 @@ impl EffectiveColumnScratch {
             c.push(l[0]);
             c.extend_from_slice(l);
         }
+        self.chain.load(p);
         self.touched = 0;
         self.seg.reset(m);
         self.node_at.clear();
@@ -572,7 +625,8 @@ impl EffectiveColumnScratch {
         -1
     }
 
-    /// Make the strip cover the segments `first..end`.
+    /// Make the strip cover the segments of the levels `first..end`. All chains
+    /// have to go through `end`.
     fn want_strip(&mut self, first: usize, end: usize) {
         let st = &mut self.strip;
         let have_some = st.first < st.end;
@@ -592,10 +646,11 @@ impl EffectiveColumnScratch {
         st.p.clear();
         st.tv_env.clear();
         st.weight.clear();
-        let v = self.lev.view(0);
         for a in st.first..st.end {
             st.start.push(st.p.len() as u32);
-            for s in self.seg.segment(&v, a, a) {
+            // Seen from level `a`, as by a parcel that has passed all below.
+            let v = self.lev.view(a);
+            for s in self.seg.segment(&v, 0, self.chain.next[a] - a, a) {
                 st.cell.push(cell(s.p_mid, s.pwrp));
                 st.p.push(s.p_mid);
                 st.tv_env.push(s.tv_env);
@@ -631,19 +686,21 @@ impl EffectiveColumnScratch {
             };
             st.weight[j] * (tv_parc - st.tv_env[j])
         }));
-        let (mut cape, mut cin) = (0.0_f64, 0.0_f64);
+        let segments = st.end - st.first;
         node.cape.clear();
+        node.cape.resize(segments + 1, 0.0);
         node.cin.clear();
-        for w in st.start.windows(2) {
-            node.cape.push(cape);
-            node.cin.push(cin);
+        node.cin.resize(segments + 1, 0.0);
+        for (s, w) in st.start.windows(2).enumerate().rev() {
+            let next = self.chain.next[st.first + s] - st.first;
+            let (mut cape, mut cin) = (node.cape[next], node.cin[next]);
             for &e in &node.energy[w[0] as usize..w[1] as usize] {
                 cape += e.max(0.0);
                 cin += e.min(0.0);
             }
+            node.cape[s] = cape;
+            node.cin[s] = cin;
         }
-        node.cape.push(cape);
-        node.cin.push(cin);
     }
 
     /// Sum `Node::mixed` of the node at `lo` with the next one, at `hi`.
@@ -653,15 +710,16 @@ impl EffectiveColumnScratch {
         }
         let mut mixed = std::mem::take(&mut self.nodes[lo].mixed);
         let (cooler, warmer) = (&self.nodes[lo].energy, &self.nodes[hi].energy);
-        let mut sum = 0.0_f64;
+        let st = &self.strip;
         mixed.clear();
-        for w in self.strip.start.windows(2) {
-            mixed.push(sum);
+        mixed.resize(st.end - st.first + 1, 0.0);
+        for (s, w) in st.start.windows(2).enumerate().rev() {
+            let mut sum = mixed[self.chain.next[st.first + s] - st.first];
             for j in w[0] as usize..w[1] as usize {
                 sum += (-cooler[j]).min(warmer[j]).max(0.0);
             }
+            mixed[s] = sum;
         }
-        mixed.push(sum);
         self.nodes[lo].mixed = mixed;
         self.nodes[lo].mixed_with_next = true;
     }
@@ -671,11 +729,15 @@ impl EffectiveColumnScratch {
     /// buoyant. `Err(false)`: the nodes cannot say.
     ///
     /// Let `a1` be the first level the moist ascent stops at and `T` the
-    /// highest buoyant level. The ascent consists of a part of segment `a1 -
-    /// 1` (from the LCL), all sub-steps of the segments `a1..T`, and a part of
-    /// segment `T` (to the EL). `T` lies between `sure`, the highest level
-    /// whose buoyancy exceeds the table's error, and `top`, the highest whose
-    /// buoyancy may be positive.
+    /// highest buoyant level. The ascent consists of a part of the layer below
+    /// `a1` (from the LCL), whole segments from `a1` on, and a part of one
+    /// segment (to the EL). `T` lies between `sure`, the highest level whose
+    /// buoyancy exceeds the table's error, and `top`, the highest whose
+    /// buoyancy may be positive. The EL is at a pressure between those of the
+    /// levels `T` and `T + 1`: where pressure falls throughout, the whole
+    /// segments are `a1..T` and the last one is `T`. In general, segments
+    /// ending at a pressure not below the higher of the two are whole, and
+    /// those starting at one not above the lower are not part of the ascent.
     ///
     /// Whole segments. With `y` the parcel's place between the nodes, its
     /// energy in a sub-step is `e = (1 - y) e0 + y e1`, off by at most
@@ -714,7 +776,12 @@ impl EffectiveColumnScratch {
         while a1 < m && p[a1] >= base.p_lcl - 0.01 {
             a1 += 1;
         }
-        if a1 <= k || a1 >= m || top + 1 >= m || self.cell[top + 1].i == CELL_NONE {
+        let highest = a1.max(top + 1);
+        if a1 <= k || highest >= m {
+            return Err(false);
+        }
+        let lowest = if self.chain.straight { highest } else { start };
+        if self.cell[lowest..=highest].iter().any(|c| c.i == CELL_NONE) {
             return Err(false);
         }
         let slip = if a1 > start {
@@ -735,40 +802,68 @@ impl EffectiveColumnScratch {
             sure -= 1;
         }
 
-        let (first_cape, first_cin) = self.lcl_part(a1 - 1, &ad);
+        let (first_cape, first_cin) = self.lcl_part(a1, &ad);
         let mut last_cape = 0.0_f64;
         let mut last_cin = 0.0_f64;
+        // Whole segments go to `surely` for certain, to `most` at most.
+        let (mut surely, mut most) = (usize::MAX, a1);
         for t in sure..=top {
-            let (cape, cin) = self.el_part(t, &ad);
+            let (cape, cin);
+            let whole_to = if self.chain.on_every[t] && self.chain.next[t] == t + 1 && t >= a1 {
+                (cape, cin) = self.el_part(t, &ad);
+                t
+            } else {
+                let whole_to = self
+                    .chain
+                    .last_not_below(p, a1, p[t].max(p[t + 1]))
+                    .unwrap_or(a1);
+                let Some(part) = self.folded_el_part(whole_to, p[t].min(p[t + 1]), &ad) else {
+                    return Err(false);
+                };
+                (cape, cin) = part;
+                whole_to
+            };
+            surely = surely.min(whole_to);
+            most = most.max(whole_to);
             last_cape = last_cape.max(cape);
             last_cin = last_cin.min(cin);
         }
 
-        // The segments `a1..sure` surely, `a1..top` at most.
         let mut whole = Bounds {
             cape_lo: 0.0,
             cape_hi: 0.0,
             cin_lo: 0.0,
             cin_hi: 0.0,
         };
-        if top > a1 {
+        if most > a1 {
             let hi = self.node(n + 1);
             let lo = self.node(n);
+            // As far as the warmer node may be buoyant, so that the strip
+            // serves the parcels to come, but not out of the table.
             let node_top = (self.nodes[hi].top as usize).max(top);
-            let in_table = (top + 1..=node_top).find(|&l| self.cell[l].i == CELL_NONE);
-            self.want_strip(a1, in_table.map_or(node_top, |l| l - 1));
+            let in_table = |&l: &usize| self.cell[l].i != CELL_NONE;
+            let strip_end = |l: &usize| self.chain.on_every[*l];
+            let Some(end) = (top..=node_top)
+                .take_while(in_table)
+                .filter(strip_end)
+                .last()
+                .or_else(|| (node_top + 1..m).take_while(in_table).find(strip_end))
+            else {
+                return Err(false);
+            };
+            self.want_strip(a1, end);
             self.sum_node(lo, n);
             self.sum_node(hi, n + 1);
             self.sum_mixed(lo, hi);
             let (lo, hi) = (&self.nodes[lo], &self.nodes[hi]);
-            let (from, to) = (a1 - self.strip.first, top - self.strip.first);
-            let surely = sure.max(a1) - self.strip.first;
+            let off = RD * margin(node_thetam(n + 1)).node * (self.lev.lnp[a1] - self.lev.lnp[most]);
+            let (from, to) = (a1 - self.strip.first, most - self.strip.first);
+            let surely = surely - self.strip.first;
             let y = (base.thetam - node_thetam(n)) / (node_thetam(n + 1) - node_thetam(n));
             let mean = |c: &dyn Fn(&Node) -> &Vec<f64>, end: usize| {
-                (1.0 - y) * (c(lo)[end] - c(lo)[from]) + y * (c(hi)[end] - c(hi)[from])
+                (1.0 - y) * (c(lo)[from] - c(lo)[end]) + y * (c(hi)[from] - c(hi)[end])
             };
-            let mixed = |end: usize| lo.mixed[end] - lo.mixed[from];
-            let off = RD * margin(node_thetam(n + 1)).node * (self.lev.lnp[a1] - self.lev.lnp[top]);
+            let mixed = |end: usize| lo.mixed[from] - lo.mixed[end];
             whole = Bounds {
                 cape_lo: mean(&|q| &q.cape, surely) - mixed(surely) - off,
                 cape_hi: mean(&|q| &q.cape, to) + off,
@@ -786,28 +881,40 @@ impl EffectiveColumnScratch {
         })
     }
 
-    /// `RD * ln(p1 / p2)` of segment `a`, at least that of any part of it, and
-    /// the least and greatest virtual temperature the environment can have in
-    /// it: T and Td are interpolated between its two levels, the virtual
-    /// temperature is not below T, and it increases with T, Td and height.
+    /// `RD * ln(p1 / p2)` from level `a` to level `b`, at least that of any
+    /// part of it, and the least and greatest virtual temperature the
+    /// environment can have between them: T and Td are interpolated between two
+    /// neighbours of the levels `a..=b`, the virtual temperature is not below T,
+    /// and it increases with T, Td and height. Level `b` has the lowest pressure.
     #[inline]
-    fn segment_env(&self, a: usize) -> (f64, f64, f64) {
+    fn env_between(&self, a: usize, b: usize) -> (f64, f64, f64) {
         let l = &self.lev;
-        let weight = RD * (l.lnp[a] - l.lnp[a + 1]) * (1.0 + 1.0e-9);
-        let cold = l.t[a].min(l.t[a + 1]);
-        let warm = virtual_temp(l.t[a].max(l.t[a + 1]), l.p[a + 1], l.td[a].max(l.td[a + 1]));
-        (weight, cold, warm)
+        let weight = RD * (l.lnp[a] - l.lnp[b]) * (1.0 + 1.0e-9);
+        let (mut cold, mut warm, mut moist) = (l.t[a], l.t[a], l.td[a]);
+        for i in a + 1..=b {
+            cold = cold.min(l.t[i]);
+            warm = warm.max(l.t[i]);
+            moist = moist.max(l.td[i]);
+        }
+        (weight, cold, virtual_temp(warm, l.p[b], moist))
     }
 
-    /// Most CAPE and most negative CIN of the part of segment `a` above the
-    /// LCL. The parcel lies between its values at the two levels: its virtual
-    /// temperature decreases with height, except that it increases, by the
-    /// mixing ratio alone, up to 1000 hPa.
-    fn lcl_part(&self, a: usize, ad: &Adiabat) -> (f64, f64) {
-        let (weight, env_cold, env_warm) = self.segment_env(a);
+    /// Most CAPE and most negative CIN of the ascent from the LCL to level
+    /// `a1`, the first it stops at. The LCL is below `a1` and, but for up to
+    /// 0.01 hPa, above `a1 - 1`.
+    fn lcl_part(&self, a1: usize, ad: &Adiabat) -> (f64, f64) {
+        self.any_part(a1 - 1, a1, ad)
+    }
+
+    /// Most CAPE and most negative CIN of any part of the way from level `a` to
+    /// level `b`. The parcel lies between its values at the two levels: its
+    /// virtual temperature decreases with height, except that it increases, by
+    /// the mixing ratio alone, up to 1000 hPa.
+    fn any_part(&self, a: usize, b: usize, ad: &Adiabat) -> (f64, f64) {
+        let (weight, env_cold, env_warm) = self.env_between(a, b);
         let p = &self.lev.p;
         let err = margin(ad.thetam).table;
-        let (below, above) = (ad.tv(p[a], self.cell[a]), ad.tv(p[a + 1], self.cell[a + 1]));
+        let (below, above) = (ad.tv(p[a], self.cell[a]), ad.tv(p[b], self.cell[b]));
         let mut warmest = below.max(above);
         if p[a] >= 1000.0 {
             warmest = warmest.max(virtual_temp(ad.thetam, 1000.0, ad.thetam));
@@ -818,8 +925,28 @@ impl EffectiveColumnScratch {
         )
     }
 
+    /// Most CAPE and most negative CIN of an ascent from level `a` to an EL at a
+    /// pressure of at least `lowest`, `None` if the column or the table ends
+    /// before that.
+    fn folded_el_part(&self, a: usize, lowest: f64, ad: &Adiabat) -> Option<(f64, f64)> {
+        let p = &self.lev.p;
+        let (mut cape, mut cin) = (0.0_f64, 0.0_f64);
+        let mut a = a;
+        while p[a] > lowest {
+            let b = self.chain.next[a];
+            if b == p.len() || self.cell[b].i == CELL_NONE {
+                return None;
+            }
+            let part = self.any_part(a, b, ad);
+            cape += part.0;
+            cin += part.1;
+            a = b;
+        }
+        Some((cape, cin))
+    }
+
     /// Most CAPE and most negative CIN of the part of segment `a` below the EL,
-    /// if `a` is the highest buoyant level.
+    /// if `a` is the highest buoyant level and the segment ends at the next one.
     ///
     /// CAPE: the parcel is nowhere warmer than at level `a`. CIN: the EL is
     /// where the straight line in pressure between the buoyancies of the two
@@ -831,7 +958,7 @@ impl EffectiveColumnScratch {
     /// the two levels, and its virtual temperature exceeds T by at most
     /// `env_warm - max(T)`. No statement for layers thicker than [`MAX_DEPTH`].
     fn el_part(&self, a: usize, ad: &Adiabat) -> (f64, f64) {
-        let (weight, env_cold, env_warm) = self.segment_env(a);
+        let (weight, env_cold, env_warm) = self.env_between(a, a + 1);
         let l = &self.lev;
         let err = margin(ad.thetam).table;
         let warmest = if l.p[a] >= 1000.0 {
@@ -991,23 +1118,20 @@ fn node_thetam(n: usize) -> f64 {
     TAB_TH0 + (n * NODE_ROWS) as f64 / TAB_TH_PER_K
 }
 
-/// The lowest level from which the column is regular up to its top: units as
-/// the bounds expect them (`cape_cin_core` converts Pa and K when it sees
-/// them), no missing value, and every level more than the 0.01 hPa above the
-/// last that the reference wants of a segment. In model output the lowest
-/// level can have a higher pressure than the surface, under a strong storm.
-fn regular_from(p: &[f64], t: &[f64], td: &[f64]) -> usize {
-    let regular = |i: usize| {
+/// The lowest level from which the column is usable up to its top: no missing
+/// value, and units as the bounds expect them (`cape_cin_core` converts Pa and
+/// K when it sees them).
+fn usable_from(p: &[f64], t: &[f64], td: &[f64]) -> usize {
+    let usable = |i: usize| {
         p[i] > 0.0
             && p[i] <= 2000.0
             && t[i] <= 150.0
             && t[i].is_finite()
             && td[i].is_finite()
-            && (i + 1 == p.len() || p[i + 1] < p[i] - 0.01)
     };
     (0..p.len())
         .rev()
-        .find(|&i| !regular(i))
+        .find(|&i| !usable(i))
         .map_or(0, |i| i + 1)
 }
 
@@ -1017,8 +1141,8 @@ fn regular_from(p: &[f64], t: &[f64], td: &[f64]) -> usize {
 /// finds it, `None` if there is none.
 ///
 /// A parcel sees nothing below its own level, so the bounds serve every parcel
-/// from the lowest level up from which the column is regular
-/// ([`regular_from`]); the others are lifted with the general `cape_cin_core`.
+/// from the lowest level up from which the column is usable ([`usable_from`]);
+/// the others are lifted with the general `cape_cin_core`.
 pub(crate) fn scan(
     ec: &mut EffectiveColumnScratch,
     p: &[f64],
@@ -1029,15 +1153,15 @@ pub(crate) fn scan(
     cin_min: f64,
 ) -> Option<LayerScan> {
     let m = p.len();
-    let regular = regular_from(p, t, td);
-    if regular + 2 <= m {
-        ec.load(&p[regular..], &t[regular..], &td[regular..]);
+    let usable = usable_from(p, t, td);
+    if usable + 2 <= m {
+        ec.load(&p[usable..], &t[usable..], &td[usable..]);
     }
-    // From here on level `k` of the column is level `k - regular` of `ec`.
+    // From here on level `k` of the column is level `k - usable` of `ec`.
     ec.layer.clear();
     for k in 0..m.saturating_sub(1) {
-        let parcel = if k >= regular {
-            ec.parcel(k - regular, cape_min, cin_min)
+        let parcel = if k >= usable {
+            ec.parcel(k - usable, cape_min, cin_min)
                 .map(|q| LayerParcel { k, ..q })
         } else {
             let (cape, cin, _, _) = cape_cin_core(
@@ -1081,7 +1205,7 @@ pub(crate) fn scan(
     {
         let q = ec.layer[i];
         if let Some(b) = ec
-            .lift(q.k - regular, q.top, cin_min)
+            .lift(q.k - usable, q.top, cin_min)
             .and_then(|l| ec.own_bounds(&l))
         {
             ec.layer[i].cape_lo = b.cape_lo;
@@ -1104,7 +1228,7 @@ pub(crate) fn scan(
         let (cape, el) = if q.from == Stage::General {
             (q.cape_lo, None)
         } else {
-            let k = q.k - regular;
+            let k = q.k - usable;
             let lifted = ec
                 .lift(k, q.top, cin_min)
                 .expect("a parcel of the layer is buoyant");
@@ -1131,7 +1255,8 @@ pub(crate) fn scan(
 /// buoyancy > 0 below and <= 0 above, both at or above the LCL and the lower
 /// one above level `k` itself, and interpolates as `last_buoyant_level` does
 /// from the same buoyancies (it does not clamp the dewpoint, so a column in
-/// which the clamp acts is left to it, as is a parcel buoyant at the top).
+/// which the clamp acts is left to it, as is a parcel buoyant at the top). A
+/// pair of which one level is below the LCL again is left to it as well.
 fn el_of(
     ec: &EffectiveColumnScratch,
     lifted: &Lifted,
@@ -1145,7 +1270,11 @@ fn el_of(
     }
     let s = lifted.last_buoyant;
     // Index 1 of the parcel's profile is level k.
-    let above_parcel = s >= 2 && ec.lev.p[k + s - 1] <= lifted.base.p_lcl;
+    let below_lcl = |s: usize| ec.lev.p[k + s - 1] > lifted.base.p_lcl;
+    if !ec.chain.straight && (below_lcl(s) || below_lcl(s + 1)) {
+        return None;
+    }
+    let above_parcel = s >= 2 && !below_lcl(s);
     Some(above_parcel.then_some(lifted.el_p))
 }
 
@@ -1346,19 +1475,145 @@ mod tests {
         (p, t, td)
     }
 
-    /// Every bound of every parcel of 3,000 soundings against the CAPE and CIN
+    /// Spoil the fall of pressure with height: 0 not at all, 1 a level or a few
+    /// with a pressure equal to or within 0.02 hPa of the one below, 2 a surface
+    /// with a lower pressure than the levels above it, 3 zigzag at some levels,
+    /// 4 at all of them.
+    fn fold(p: &mut [f64], kind: usize, rnd: &mut impl FnMut() -> f64) {
+        let n = p.len();
+        match kind {
+            0 => {}
+            1 => {
+                for _ in 0..1 + (4.0 * rnd()) as usize {
+                    let k = 1 + ((n - 1) as f64 * rnd()) as usize;
+                    p[k] = p[k - 1] + if rnd() < 0.3 { 0.0 } else { 0.04 * (rnd() - 0.5) };
+                }
+            }
+            2 => p[0] = p[1] * (1.0 - 0.02 * rnd()),
+            _ => {
+                let size = 0.06 * rnd();
+                for pk in p.iter_mut() {
+                    if kind == 4 || rnd() < 0.2 {
+                        *pk *= 1.0 + size * (rnd() - 0.5);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The layer from the reference: every parcel lifted.
+    fn layer_by_reference(p: &[f64], t: &[f64], td: &[f64], h: &[f64]) -> Option<LayerScan> {
+        let mut layer: Option<LayerScan> = None;
+        for k in 0..p.len() - 1 {
+            let (cape, cin, _, _) = cape_cin_core_reference(
+                &p[k..],
+                &t[k..],
+                &td[k..],
+                &h[k..],
+                p[k],
+                t[k],
+                td[k],
+                "sb",
+                100.0,
+                300.0,
+                None,
+            );
+            if cape >= 100.0 && cin >= -250.0 {
+                let l = layer.get_or_insert(LayerScan {
+                    base: k,
+                    top: k,
+                    mu: k,
+                    mu_cape: 0.0,
+                    mu_el: None,
+                });
+                l.top = k;
+                if cape > l.mu_cape {
+                    (l.mu_cape, l.mu) = (cape, k);
+                }
+            } else if layer.is_some() {
+                break;
+            }
+        }
+        layer
+    }
+
+    /// The layer of 5,000 soundings, in most of which pressure does not fall
+    /// from every level to the next, against the reference.
+    #[test]
+    fn scan_finds_the_layer_of_the_reference() {
+        let mut rnd = random(5);
+        let mut ec = EffectiveColumnScratch::default();
+        let (mut layers, mut own_el) = ([0; 5], [0; 5]);
+        for i in 0..5_000 {
+            let kind = i % 5;
+            let (mut p, t, td) = sounding(&mut rnd);
+            let h: Vec<f64> = p.iter().map(|pk| 8000.0 * (p[0] / pk).ln()).collect();
+            fold(&mut p, kind, &mut rnd);
+            let want = layer_by_reference(&p, &t, &td, &h);
+            let got = scan(&mut ec, &p, &t, &td, &h, 100.0, -250.0);
+            let key = |l: &LayerScan| (l.base, l.top, l.mu, l.mu_cape.to_bits());
+            assert_eq!(
+                got.as_ref().map(key),
+                want.as_ref().map(key),
+                "kind {kind}: {p:?} {t:?} {td:?}"
+            );
+            let Some(got) = got else { continue };
+            layers[kind] += 1;
+            if let Some(el_p) = got.mu_el {
+                let el = crate::met::thermo::el(&p[got.mu..], &t[got.mu..], &td[got.mu..]);
+                assert_eq!(
+                    el_p.map(f64::to_bits),
+                    el.map(|e| e.0.to_bits()),
+                    "kind {kind}: {p:?} {t:?} {td:?}"
+                );
+                own_el[kind] += 1;
+            }
+        }
+        eprintln!("layers by kind {layers:?}, with the EL of the ascent {own_el:?}");
+        assert!(layers.iter().all(|&n| n > 100) && own_el.iter().all(|&n| n > 50));
+    }
+
+    /// CAPE, CIN, LCL and LFC of the usual parcels where pressure does not fall
+    /// from every level to the next, against the reference.
+    #[test]
+    fn parcels_of_folded_columns_match_the_reference() {
+        let mut rnd = random(6);
+        for i in 0..5_000 {
+            let (mut p, t, td) = sounding(&mut rnd);
+            let h: Vec<f64> = p.iter().map(|pk| 8000.0 * (p[0] / pk).ln()).collect();
+            fold(&mut p, i % 5, &mut rnd);
+            for (parcel, top) in [("sb", None), ("ml", None), ("mu", None), ("ml", Some(3000.0))] {
+                let run = |f: fn(
+                    &[f64], &[f64], &[f64], &[f64], f64, f64, f64, &str, f64, f64, Option<f64>,
+                ) -> (f64, f64, f64, f64)| {
+                    let v = f(
+                        &p[1..], &t[1..], &td[1..], &h[1..], p[0], t[0], td[0], parcel, 100.0,
+                        300.0, top,
+                    );
+                    [v.0, v.1, v.2, v.3].map(f64::to_bits)
+                };
+                assert_eq!(
+                    run(cape_cin_core),
+                    run(cape_cin_core_reference),
+                    "{parcel} {top:?}: {p:?} {t:?} {td:?}"
+                );
+            }
+        }
+    }
+
+    /// Every bound of every parcel of 5,000 soundings against the CAPE and CIN
     /// of the reference.
     #[test]
     fn bounds_enclose_every_parcel() {
         let mut rnd = random(4);
         let mut ec = EffectiveColumnScratch::default();
-        let (mut by_column, mut by_parcel, mut never_buoyant) = (0, 0, 0);
-        for _ in 0..3_000 {
-            let (p, t, td) = sounding(&mut rnd);
+        let (mut by_column, mut by_parcel, mut never_buoyant) = ([0; 5], 0, 0);
+        for i in 0..5_000 {
+            let kind = i % 5;
+            let (mut p, t, td) = sounding(&mut rnd);
             let h: Vec<f64> = p.iter().map(|pk| 8000.0 * (p[0] / pk).ln()).collect();
-            if regular_from(&p, &t, &td) > 0 {
-                continue;
-            }
+            fold(&mut p, kind, &mut rnd);
+            assert_eq!(usable_from(&p, &t, &td), 0);
             ec.load(&p, &t, &td);
             for k in 0..p.len() - 1 {
                 let (cape, cin, _, _) = cape_cin_core_reference(
@@ -1388,7 +1643,7 @@ mod tests {
                                 && (cape == 0.0 || (b.cin_lo <= cin && cin <= b.cin_hi)),
                             "level {k}: {b:?}, {cape} {cin}, {p:?} {t:?} {td:?}"
                         );
-                        by_column += 1;
+                        by_column[kind] += 1;
                         top
                     }
                     ColumnStage::Open(top) => top,
@@ -1407,7 +1662,7 @@ mod tests {
                 }
             }
         }
-        eprintln!("bounded by column {by_column}, by parcel {by_parcel}, out {never_buoyant}");
-        assert!(by_column > 5_000 && by_parcel > 5_000 && never_buoyant > 5_000);
+        eprintln!("bounded by column {by_column:?}, by parcel {by_parcel}, out {never_buoyant}");
+        assert!(by_column.iter().all(|&n| n > 1_000) && by_parcel > 5_000 && never_buoyant > 5_000);
     }
 }
