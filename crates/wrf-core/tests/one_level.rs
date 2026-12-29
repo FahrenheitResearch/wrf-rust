@@ -30,7 +30,7 @@ fn slp_and_pvo_need_two_levels() {
         let opts = ComputeOpts::default();
         let two = getvar(&file(2), name, Some(0), &opts).unwrap();
         assert!(two.data.iter().all(|v| v.is_finite()), "{name}");
-        let one = getvar(&file(1), name, Some(0), &opts).err().expect(name);
+        let one = getvar(&file(1), name, Some(0), &opts).expect_err(name);
         assert!(
             one.to_string().contains("two model levels"),
             "{name}: {one}"

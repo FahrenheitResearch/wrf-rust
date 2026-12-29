@@ -1516,23 +1516,25 @@ mod tests {
     use super::*;
 
     /// A pressure no atmosphere has, at one of the lowest levels: the same
-    /// values, and no buffer that grows with it.
+    /// values, and no buffer that grows with it. A surface pressure above 2000 is
+    /// taken for Pa: the ascents start at 2e4 to 1e7 hPa.
     #[test]
     fn a_huge_pressure_does_not_fill_the_memory() {
         let p: Vec<f64> = (0..40).map(|k| 1000.0 * (-0.07 * k as f64).exp()).collect();
         let t: Vec<f64> = (0..40).map(|k| 28.0 - 2.4 * k as f64).collect();
         let td: Vec<f64> = t.iter().map(|t| t - 4.0).collect();
         let h: Vec<f64> = (1..41).map(|k| 550.0 * k as f64).collect();
+        type Ascent = fn(
+            &[f64], &[f64], &[f64], &[f64], f64, f64, f64, &str, f64, f64, Option<f64>,
+        ) -> (f64, f64, f64, f64);
         let mut deep = 0;
         for level in 0..4 {
-            for huge in [2.0e4, 9.0e5, 3.0e6, 2.0e7] {
+            for huge in [2.0e6, 9.0e7, 3.0e8, 1.0e9] {
                 let mut q = p.clone();
                 q[level] = huge;
                 let (from, parcels) = (level.min(1), ["sb", "ml", "mu"]);
                 for parcel in parcels {
-                    let run = |f: fn(
-                        &[f64], &[f64], &[f64], &[f64], f64, f64, f64, &str, f64, f64, Option<f64>,
-                    ) -> (f64, f64, f64, f64)| {
+                    let run = |f: Ascent| {
                         let v = f(
                             &q[from..], &t[from..], &td[from..], &h[from..], q[level], t[level],
                             td[level], parcel, 100.0, 300.0, None,
@@ -1546,8 +1548,11 @@ mod tests {
             }
         }
         assert!(deep > 0);
+        // Sub-steps are 10 hPa: about 9e4 of the deepest ascent that is stored,
+        // 1e6 of the deepest of all.
         let stored = PARCEL_SCRATCH.with(|c| c.borrow().1.steps.capacity());
-        assert!(stored <= 2 * (MAX_STORED_DEPTH / 10.0) as usize, "{stored}");
+        let most = (MAX_STORED_DEPTH / 10.0) as usize;
+        assert!((most / 2..=2 * most).contains(&stored), "{stored}");
     }
 
     /// The grouped ascent, with and without AVX2, against `satlift` one level
