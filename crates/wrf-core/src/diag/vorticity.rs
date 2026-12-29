@@ -263,6 +263,11 @@ pub fn compute_pvo(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResult<Vec<
     let nx = f.nx;
     let ny = f.ny;
     let nz = f.nz;
+    if nz < 2 {
+        return Err(crate::error::WrfError::Compute(format!(
+            "pvo needs two model levels, the file has {nz}"
+        )));
+    }
     let nxy = nx * ny;
     let dx = f.dx;
     let dy = f.dy;
