@@ -5,17 +5,62 @@ Rust-powered WRF post-processing with Python bindings. 96 diagnostic variables, 
 ## Install
 
 ```bash
-python -m pip install --force-reinstall "wrf-rust==0.2.53"
+python -m pip install --force-reinstall "wrf-rust==0.2.54"
 ```
 
 Pre-built wheels for Python 3.10-3.14 on Linux, macOS, and Windows. No Rust toolchain, no system libraries, no conda required.
 
-`0.2.53` is the current release of the `0.2.x` compatibility line for
+`0.2.54` is the current release of the `0.2.x` compatibility line for
 applications built against `0.2.35` and later, including WRF-Runner. An
 unpinned `pip install -U wrf-rust` selects it; pinning the exact version as
 shown above keeps a plotting setup reproducible. The step from `0.2.39` to
 `0.2.50` is only a numbering choice: there are no `0.2.40` to `0.2.49`
 releases.
+
+## 0.2.54 Parcels Start at the Ground on Fine Grids
+
+Values change on grids finer than 2 km (`DX` and `DY` both under 2000 m). On
+grids of 2 km and coarser every value compared is bit-identical to `0.2.53`.
+
+Parcels and column profiles used to start at the file's `PSFC`. Some models
+write the weight of the air column there, and inside a storm on a fine grid that
+is not the pressure at the ground: in files of 111 m and 333 m grids it was up to
+11.5 hPa away. On fine grids they now start at the pressure of the lowest level,
+`P` + `PB`, brought down over the lower half of the lowest layer with that
+level's own temperature and moisture.
+
+This moves CAPE, CIN, LCL, LFC, EL, ECAPE, the effective inflow layer, helicity
+and Bunkers storm motion (where they are weighted by pressure, the default), and
+the indices made of them: STP, SCP, EHI, SHIP, BRN, critical angle, TEHI, TTS and
+VTP. `PSFC`, `slp`, `dp2m`, `rh2m` and the fire weather indices do not change.
+`PSFC` stays the start where the file has no `DX` or lacks one of `P`, `PB`, `T`,
+`QVAPOR`, `PH`, `PHB`.
+
+How far the values move, on all 164,025 columns of a storm on a 111 m grid:
+
+| | mean in `0.2.53` | mean size of the change | largest |
+| --- | --- | --- | --- |
+| `sbcape` | 1621 J/kg | 12.0 | 106 |
+| `mlcape` | 1558 J/kg | 0.3 | 162 |
+| `mucape` | 1765 J/kg | 4.1 | 428 |
+| `lcl` | 312 m | 6.3 | 60 |
+| `srh1` | 420 m2/s2 | 0.16 | 10.4 |
+
+A file of the original WRF model changes little, because its `PSFC` already
+belongs to its `P`: with the grid spacing of a 12 km file set to 1 km, `PSFC` was
+0.16 hPa off on average, and `sbcape` moved by 0.5 J/kg on average (mean 165) and
+by up to 73. `mlcape` moved by 0.1 J/kg on average, by more than 50 J/kg in 67 of
+126,776 columns, and by 399 in one.
+
+How it was checked: at 24 columns of the 111 m file `sbcape` equals the CAPE of
+a parcel handed in by hand with the pressure at the ground worked out separately.
+On two files of 3 km grids and one of 12 km all products gave the same bytes as
+`0.2.53`.
+
+Time on a file of 1000 x 1000 columns and 59 levels with a 111 m grid, 8 threads,
+medians of 8 and 9 runs on a busy shared machine: `cape_2d` 5.22 s (`0.2.53`:
+5.14 s), `srh1` 4.32 s (4.20 s), which now also reads the lowest level of `T` and
+`QVAPOR`.
 
 ## 0.2.53 Faster Effective Inflow Layer on Nest Start Files, Same Values
 
