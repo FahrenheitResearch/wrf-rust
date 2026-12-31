@@ -77,7 +77,7 @@ pub(crate) fn compute_cape_fields(
     let tc = f.temperature_c(t)?;
     let qv = f.qvapor(t)?;
     let h_agl = f.height_agl(t)?;
-    let psfc = f.psfc(t)?;
+    let psfc = f.ground_pressure(t)?;
     let t2 = match lake_interp {
         Some(a) if a > 0.0 => f.t2_lake_corrected(t, a)?,
         _ => f.t2(t)?.to_vec(),
@@ -421,7 +421,7 @@ pub(crate) fn effective_inflow_layer_grid(
     let tc = f.temperature_c(t)?;
     let qv = f.qvapor(t)?;
     let h_agl = f.height_agl(t)?;
-    let psfc = f.psfc(t)?;
+    let psfc = f.ground_pressure(t)?;
     let t2 = f.t2_for_opts(t, opts)?;
     let q2 = f.q2_for_opts(t, opts)?;
     let nz = f.nz;
@@ -501,7 +501,7 @@ pub fn compute_el(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<f6
     let tc = f.temperature_c(t)?;
     let qv = f.qvapor(t)?;
     let h_agl = f.height_agl(t)?;
-    let psfc_raw = f.psfc(t)?;
+    let psfc_raw = f.ground_pressure(t)?;
     let t2_raw = f.t2(t)?;
     let q2 = f.q2(t)?;
 

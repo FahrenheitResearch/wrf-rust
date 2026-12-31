@@ -686,7 +686,9 @@ pub fn compute_critical_angle(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfR
     let cosa = f.cosalpha(t)?;
     let h_agl = f.height_agl(t)?;
     let pres_hpa = f.pressure_hpa(t)?;
-    let psfc_hpa: Vec<f64> = f.psfc(t)?.iter().map(|p| p / 100.0).collect();
+    let weighted = opts.storm_motion.is_none()
+        && opts.storm_motion_method != Some(StormMotionMethod::NonPressureWeighted);
+    let psfc_hpa = crate::diag::srh::column_base_pressure_hpa(f, t, weighted)?;
 
     let nx = f.nx;
     let ny = f.ny;
@@ -812,7 +814,7 @@ pub fn compute_ship(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<
 pub fn compute_bri(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<f64>> {
     let pres_hpa = f.pressure_hpa(t)?;
     let h_agl = f.height_agl(t)?;
-    let psfc = f.psfc(t)?;
+    let psfc = f.ground_pressure(t)?;
     let u = f.u_destag(t)?;
     let v = f.v_destag(t)?;
     let u10 = f.u10(t)?;

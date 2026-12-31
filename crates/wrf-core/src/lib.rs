@@ -4,6 +4,7 @@ pub mod error;
 pub mod extract;
 pub mod file;
 pub mod grid;
+pub mod ground;
 pub mod met;
 pub mod multi;
 pub mod parallel;

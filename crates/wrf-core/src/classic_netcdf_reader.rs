@@ -33,6 +33,16 @@ impl ClassicNetcdfFile {
     }
 
     pub fn read_f64_slice(&self, name: &str, time_index: usize) -> WrfResult<Vec<f64>> {
+        self.read_slice(name, time_index, false)
+    }
+
+    /// The lowest level of a variable `[Time, level, y, x]` at one time. A
+    /// variable of another shape gives its whole time slice.
+    pub fn read_f64_lowest_level(&self, name: &str, time_index: usize) -> WrfResult<Vec<f64>> {
+        self.read_slice(name, time_index, true)
+    }
+
+    fn read_slice(&self, name: &str, time_index: usize, lowest: bool) -> WrfResult<Vec<f64>> {
         let var = self.nc.variable(name).map_err(nc_err)?;
         let shape = var.shape();
         let has_time_dim = var
@@ -53,6 +63,9 @@ impl ClassicNetcdfFile {
                 end,
                 step: 1,
             }));
+            if lowest && shape.len() == 4 {
+                selections[1] = NcSliceInfoElem::Index(0);
+            }
             self.nc
                 .read_variable_slice_as_f64(name, &NcSliceInfo { selections })
                 .map_err(nc_err)?

@@ -65,6 +65,18 @@ impl WrfLike {
         file
     }
 
+    /// Leave a global attribute out.
+    pub fn without_att(&mut self, name: &str) -> &mut Self {
+        self.atts.retain(|(n, _)| n != name);
+        self
+    }
+
+    /// Leave a variable out.
+    pub fn without_var(&mut self, name: &str) -> &mut Self {
+        self.vars.retain(|var| var.name != name);
+        self
+    }
+
     fn dim(&self, name: &str) -> usize {
         self.dims.iter().position(|(n, _)| n == name).expect("known dimension")
     }

@@ -601,24 +601,7 @@ impl PureRustFile {
     pub fn read_f64(&self, name: &str) -> WrfResult<Vec<f64>> {
         let info = self.get_dataset_info(name)?;
         let raw = self.read_raw_data(name, &info)?;
-        let out = match info.dtype {
-            DType::F32 => raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64)
-                .collect(),
-            DType::F64 => raw
-                .chunks_exact(8)
-                .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
-                .collect(),
-            DType::I32 => raw
-                .chunks_exact(4)
-                .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as f64)
-                .collect(),
-            DType::U8 | DType::FixedString(_) => {
-                raw.iter().map(|&b| b as f64).collect()
-            }
-        };
-        Ok(out)
+        Ok(raw_to_f64(&raw, &info.dtype))
     }
 
     /// Read a single time-slice of a dataset as `Vec<f64>`.
@@ -641,24 +624,31 @@ impl PureRustFile {
         }
 
         let raw = self.read_raw_data_slice(&info, time_index)?;
-        let out = match info.dtype {
-            DType::F32 => raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64)
-                .collect(),
-            DType::F64 => raw
-                .chunks_exact(8)
-                .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
-                .collect(),
-            DType::I32 => raw
-                .chunks_exact(4)
-                .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as f64)
-                .collect(),
-            DType::U8 | DType::FixedString(_) => {
-                raw.iter().map(|&b| b as f64).collect()
+        Ok(raw_to_f64(&raw, &info.dtype))
+    }
+
+    /// Read the lowest level of a dataset `[Time, level, y, x]` at one time as
+    /// `Vec<f64>`: that part of a contiguous dataset, or the chunks that hold it.
+    /// A dataset of another shape gives its whole time slice.
+    pub fn read_f64_lowest_level(&self, name: &str, time_index: usize) -> WrfResult<Vec<f64>> {
+        let mut info = self.get_dataset_info(name)?;
+        if info.shape.len() != 4 || time_index >= info.shape[0] || info.shape[1] < 2 {
+            return self.read_f64_slice(name, time_index);
+        }
+        let elem_size = info.dtype.size();
+        let slice_bytes = info.shape[1..].iter().product::<usize>() * elem_size;
+        let level_bytes = slice_bytes / info.shape[1];
+        let raw = match info.layout {
+            Layout::Contiguous { addr, size } if addr != UNDEF_ADDR && size != 0 => {
+                read_bytes(&self.reader, addr + (time_index * slice_bytes) as u64, level_bytes)?
+            }
+            _ => {
+                // As if the dataset had one level: the chunks above it are left out.
+                info.shape[1] = 1;
+                self.read_raw_data_slice(&info, time_index)?
             }
         };
-        Ok(out)
+        Ok(raw_to_f64(&raw, &info.dtype))
     }
 
     /// Read a dataset as raw bytes (useful for U8/char data like Times).
@@ -1088,6 +1078,9 @@ impl PureRustFile {
                         || time_index >= chunk_time_start + chunk_time_size
                     {
                         return Ok(None);
+                    }
+                    if offsets.iter().zip(shape).any(|(&start, &len)| start as usize >= len) {
+                        return Ok(None); // nothing of this chunk is asked for
                     }
 
                     let compressed =
@@ -2780,6 +2773,25 @@ fn copy_chunk_to_output(
     }
 }
 
+/// The values of a dataset's bytes (little-endian) as f64.
+fn raw_to_f64(raw: &[u8], dtype: &DType) -> Vec<f64> {
+    match dtype {
+        DType::F32 => raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64)
+            .collect(),
+        DType::F64 => raw
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect(),
+        DType::I32 => raw
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()) as f64)
+            .collect(),
+        DType::U8 | DType::FixedString(_) => raw.iter().map(|&b| b as f64).collect(),
+    }
+}
+
 /// Copy a single time-slice from a decompressed chunk into the output buffer.
 ///
 /// `shape` is the full dataset shape `[T, nz, ny, nx]`.
@@ -3119,6 +3131,51 @@ mod tests {
                 fast, reference,
                 "case {case}: shape {shape:?} chunk {chunk_shape:?} offsets {offsets:?} es {elem_size} t {time_index}"
             );
+        }
+    }
+
+    #[test]
+    fn a_dataset_taken_as_one_level_gives_its_lowest_level() {
+        let mut rng = Lcg(23);
+        for case in 0..300 {
+            let shape = [1 + rng.below(3), 2 + rng.below(6), 1 + rng.below(7), 1 + rng.below(7)];
+            let chunk_shape: Vec<usize> = shape.iter().map(|&n| 1 + rng.below(n)).collect();
+            let value = |at: &[usize]| ((at[0] * 8 + at[1]) * 8 + at[2]) * 8 + at[3];
+            let time_index = rng.below(shape[0]);
+            let one_level = [shape[0], 1, shape[2], shape[3]];
+            let mut got = vec![0u8; shape[2] * shape[3] * 2];
+            let index = |mut n: usize, of: &[usize]| {
+                let mut at = vec![0; of.len()];
+                for d in (0..of.len()).rev() {
+                    at[d] = n % of[d];
+                    n /= of[d];
+                }
+                at
+            };
+            let grid: Vec<usize> = (0..4).map(|d| shape[d].div_ceil(chunk_shape[d])).collect();
+            for c in 0..grid.iter().product() {
+                let origin: Vec<usize> =
+                    index(c, &grid).iter().zip(&chunk_shape).map(|(n, len)| n * len).collect();
+                if origin[1] > 0 || !(origin[0]..origin[0] + chunk_shape[0]).contains(&time_index) {
+                    continue;
+                }
+                let chunk: Vec<u8> = (0..chunk_shape.iter().product())
+                    .flat_map(|n| {
+                        let at: Vec<usize> =
+                            index(n, &chunk_shape).iter().zip(&origin).map(|(a, b)| a + b).collect();
+                        (value(&at) as u16).to_le_bytes()
+                    })
+                    .collect();
+                copy_chunk_to_output_slice(
+                    &chunk, &mut got, &one_level, &chunk_shape, &origin, 2, time_index,
+                );
+            }
+            let want: Vec<u8> = (0..shape[2] * shape[3])
+                .flat_map(|n| {
+                    (value(&[time_index, 0, n / shape[3], n % shape[3]]) as u16).to_le_bytes()
+                })
+                .collect();
+            assert_eq!(got, want, "case {case}: shape {shape:?} chunk {chunk_shape:?} t {time_index}");
         }
     }
 

@@ -351,6 +351,8 @@ All CAPE variables support `top_m` for truncated integration (e.g. `top_m=3000` 
 
 ECAPE-family variables use the same `getvar()` entry point but also accept `storm_motion_type`, `entrainment_rate`, and `pseudoadiabatic`. They support `parcel_type="sb"`, `"ml"`, or `"mu"`, but they do not currently support the generic custom parcel thermodynamics (`parcel_pressure`, `parcel_temperature`, `parcel_dewpoint`).
 
+Parcels start at the pressure at the ground. On grids of 2 km and coarser that is the file's `PSFC`. On finer grids (`DX` and `DY` both under 2000 m) it is the pressure of the lowest level, `P` + `PB`, brought down to the ground, because some models write the weight of the air column as `PSFC`, which inside storms is not the pressure at the ground. The helicity and storm-motion variables weight their layers from the same pressure. `PSFC` stays in use where the file has no `DX` or lacks one of `P`, `PB`, `T`, `QVAPOR`, `PH`, `PHB`. `getvar(f, "PSFC")` always returns the file's own values.
+
 ### Wind
 
 `ua` `va` `wa` `wspd` `wdir` `wspd10` `wdir10` `uvmet` `uvmet10`

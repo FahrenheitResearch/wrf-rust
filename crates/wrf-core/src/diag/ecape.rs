@@ -387,7 +387,7 @@ fn compute_ecape_fields(
     let temperature = f.temperature(t)?;
     let qvapor = f.qvapor(t)?;
     let height_agl = f.height_agl(t)?;
-    let psfc = f.psfc(t)?;
+    let psfc = f.ground_pressure(t)?;
     let t2 = f.t2_for_opts(t, opts)?;
     let q2 = f.q2_for_opts(t, opts)?;
     let u_grid = f.u_destag(t)?;

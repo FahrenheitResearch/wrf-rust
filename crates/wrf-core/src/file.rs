@@ -196,6 +196,13 @@ impl WrfFile {
         backend::nc_read_f64_time(&var, t)
     }
 
+    /// The lowest level of a mass-point volume. Shape: `[ny, nx]`.
+    fn read_lowest_level(&self, name: &str, t: usize) -> WrfResult<Vec<f64>> {
+        let mut data = self.read_var(name, t)?;
+        data.truncate(self.nxy());
+        Ok(data)
+    }
+
     /// Check if a variable exists in the file.
     pub fn has_var(&self, name: &str) -> bool {
         self.nc.variable(name).is_some()
@@ -330,6 +337,12 @@ impl WrfFile {
     /// Only reads the bytes for the requested timestep (not the whole variable).
     pub fn read_var(&self, name: &str, t: usize) -> WrfResult<Vec<f64>> {
         self.hdf5.read_f64_slice(name, t)
+    }
+
+    /// The lowest level of a mass-point volume, without reading those above it.
+    /// Shape: `[ny, nx]`.
+    fn read_lowest_level(&self, name: &str, t: usize) -> WrfResult<Vec<f64>> {
+        self.hdf5.read_f64_lowest_level(name, t)
     }
 
     /// Check if a variable exists in the file.
@@ -485,6 +498,10 @@ impl WrfFile {
             let ph = self.read_var("PH", t)?;
             let phb = self.read_var("PHB", t)?;
             let stag: Vec<f64> = ph.par_iter().with_min_len(4096).zip(phb.par_iter().with_min_len(4096)).map(|(a, b)| a + b).collect();
+            if self.parcels_start_from_lowest_level() {
+                // The faces are at hand here; ground_pressure would read both variables again.
+                self.store_cached_field(lowest_level_agl_key(t), half_lowest_layer(&stag, self.nxy()));
+            }
             Ok(grid::destagger_z(&stag, self.nz_stag, self.ny, self.nx))
         })
     }
@@ -509,7 +526,7 @@ impl WrfFile {
             Ok(theta
                 .par_iter().with_min_len(4096)
                 .zip(pres.par_iter().with_min_len(4096))
-                .map(|(th, p)| th * (p / P0).powf(KAPPA))
+                .map(|(th, p)| temperature_k(*th, *p))
                 .collect())
         })
     }
@@ -553,6 +570,70 @@ impl WrfFile {
     pub fn psfc(&self, t: usize) -> WrfResult<SharedField> {
         let key = format!("psfc_{t}");
         self.cached_or_compute(&key, || self.read_var("PSFC", t))
+    }
+
+    /// Whether this file's parcels start from the pressure of the lowest level
+    /// instead of PSFC: a grid finer than 2 km by the wider of DX and DY. A file
+    /// without DX is no fine grid ([`WrfFile::dx`] reads 1000 m then).
+    fn parcels_start_from_lowest_level(&self) -> bool {
+        let dx = self.global_attr_f64("DX").unwrap_or(f64::NAN);
+        let dy = self.global_attr_f64("DY").unwrap_or(dx);
+        crate::ground::starts_from_lowest_level(if dy > dx { dy } else { dx })
+    }
+
+    /// Height of the lowest level above the ground (m), half the thickness of
+    /// the lowest layer. Shape: `[ny, nx]`.
+    fn lowest_level_agl(&self, t: usize) -> WrfResult<SharedField> {
+        self.cached_or_compute(&lowest_level_agl_key(t), || {
+            Ok(half_lowest_layer(&self.geopotential_stag(t)?, self.nxy()))
+        })
+    }
+
+    /// Pressure at the ground (Pa), where a parcel starts and a column's profile
+    /// begins. Shape: `[ny, nx]`.
+    ///
+    /// PSFC. On a grid finer than 2 km, by DX and DY, it is the pressure of the
+    /// lowest level, P + PB, brought down to the ground with that level's
+    /// temperature and moisture ([`crate::ground`]). PSFC stays in columns whose
+    /// lowest level cannot stand for the ground, and in a file that lacks one of
+    /// the variables needed.
+    pub fn ground_pressure(&self, t: usize) -> WrfResult<SharedField> {
+        let psfc = self.psfc(t)?;
+        let needed = ["P", "PB", "T", "QVAPOR", "PH", "PHB"];
+        if !self.parcels_start_from_lowest_level() || !needed.iter().all(|name| self.has_var(name)) {
+            return Ok(psfc);
+        }
+        self.cached_or_compute(&format!("ground_pressure_{t}"), || {
+            let nxy = self.nxy();
+            let pres = self.full_pressure(t)?;
+            let above_ground = self.lowest_level_agl(t)?;
+            // A wind diagnostic has read neither temperature nor moisture and
+            // needs no more of them than this one level.
+            let temp = match self.cached_field(&format!("temp_{t}")) {
+                Some(temp) => temp,
+                None => self
+                    .read_lowest_level("T", t)?
+                    .iter()
+                    .zip(pres.iter())
+                    .map(|(theta, p)| temperature_k(theta + 300.0, *p))
+                    .collect(),
+            };
+            let qv = match self.cached_field(&format!("qvapor_{t}")) {
+                Some(qv) => qv,
+                None => self.read_lowest_level("QVAPOR", t)?.into(),
+            };
+            if [&pres, &above_ground, &temp, &qv].iter().any(|field| field.len() < nxy) {
+                return Ok(psfc.to_vec()); // a variable that was never written
+            }
+            Ok((0..nxy)
+                .into_par_iter()
+                .with_min_len(4096)
+                .map(|ij| {
+                    crate::ground::ground_pressure_pa(pres[ij], temp[ij], qv[ij], above_ground[ij])
+                        .unwrap_or(psfc[ij])
+                })
+                .collect())
+        })
     }
 
     /// 2-m temperature (K). Shape: `[ny, nx]`.
@@ -803,6 +884,26 @@ impl WrfFile {
             Ok(trim_time_dim(dims, self.nt))
         }
     }
+}
+
+/// Temperature (K) from potential temperature (K) and pressure (Pa).
+fn temperature_k(theta: f64, p: f64) -> f64 {
+    theta * (p / P0).powf(KAPPA)
+}
+
+fn lowest_level_agl_key(t: usize) -> String {
+    format!("lowest_level_agl_{t}")
+}
+
+/// Half the thickness (m) of the lowest layer of a geopotential (m^2/s^2) on
+/// staggered levels; NaN in every column where the file has no second level.
+fn half_lowest_layer(geopotential_stag: &[f64], nxy: usize) -> Vec<f64> {
+    (0..nxy)
+        .map(|ij| match (geopotential_stag.get(ij), geopotential_stag.get(nxy + ij)) {
+            (Some(ground), Some(above)) => 0.5 * (above - ground) / G,
+            _ => f64::NAN,
+        })
+        .collect()
 }
 
 fn trim_time_dim(mut dims: Vec<usize>, nt: usize) -> Vec<usize> {

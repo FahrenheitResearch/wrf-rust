@@ -61,6 +61,14 @@ impl PureRustFile {
         }
     }
 
+    /// The lowest level of a 4-D variable at one time.
+    pub fn read_f64_lowest_level(&self, name: &str, time_index: usize) -> WrfResult<Vec<f64>> {
+        match self {
+            Self::Classic(reader) => reader.read_f64_lowest_level(name, time_index),
+            Self::Hdf5(reader) => reader.read_f64_lowest_level(name, time_index),
+        }
+    }
+
     pub fn read_u8(&self, name: &str) -> WrfResult<Vec<u8>> {
         match self {
             Self::Classic(reader) => reader.read_u8(name),

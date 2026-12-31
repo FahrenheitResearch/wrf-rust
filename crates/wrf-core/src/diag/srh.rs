@@ -17,6 +17,18 @@ fn resolved_storm_motion_method(opts: &ComputeOpts) -> StormMotionMethod {
         .unwrap_or(StormMotionMethod::PressureWeighted)
 }
 
+/// Pressure (hPa) at the bottom of every column for a Bunkers storm motion.
+/// Only the pressure-weighted form uses it, so only that one asks for the
+/// pressure at the ground, which can cost reading T and QVAPOR.
+pub(crate) fn column_base_pressure_hpa(
+    f: &WrfFile,
+    t: usize,
+    weighted: bool,
+) -> WrfResult<Vec<f64>> {
+    let base = if weighted { f.ground_pressure(t)? } else { f.psfc(t)? };
+    Ok(base.iter().map(|p| p / 100.0).collect())
+}
+
 fn bunkers_cache_key(t: usize, method: StormMotionMethod) -> String {
     let method = match method {
         StormMotionMethod::PressureWeighted => "pw",
@@ -83,7 +95,9 @@ pub fn compute_srh_field(
     let cosa = f.cosalpha(t)?;
     let h_agl = f.height_agl(t)?;
     let pres_hpa = f.pressure_hpa(t)?;
-    let psfc_hpa: Vec<f64> = f.psfc(t)?.iter().map(|p| p / 100.0).collect();
+    let weighted = storm_motion.is_none()
+        && !matches!(storm_motion_method, Some(StormMotionMethod::NonPressureWeighted));
+    let psfc_hpa = column_base_pressure_hpa(f, t, weighted)?;
     let u10_grid = f.u10(t)?;
     let v10_grid = f.v10(t)?;
 
@@ -208,7 +222,8 @@ fn compute_bunkers_columns(
     let cosa = f.cosalpha(t)?;
     let h_agl = f.height_agl(t)?;
     let pres_hpa = f.pressure_hpa(t)?;
-    let psfc_hpa: Vec<f64> = f.psfc(t)?.iter().map(|p| p / 100.0).collect();
+    let weighted = storm_motion_method == StormMotionMethod::PressureWeighted;
+    let psfc_hpa = column_base_pressure_hpa(f, t, weighted)?;
     let u10_grid = f.u10(t)?;
     let v10_grid = f.v10(t)?;
 
@@ -360,7 +375,7 @@ pub fn compute_effective_srh(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfRe
     let pres_hpa = f.pressure_hpa(t)?;
     let tc = f.temperature_c(t)?;
     let qv = f.qvapor(t)?;
-    let psfc = f.psfc(t)?;
+    let psfc = f.ground_pressure(t)?;
     let t2 = f.t2_for_opts(t, opts)?;
     let q2 = f.q2_for_opts(t, opts)?;
     let u10_grid = f.u10(t)?;
