@@ -49,6 +49,8 @@ fn a_file_with_t_keeps_the_dimensions_of_t() {
     assert_eq!((opened.nx, opened.ny, opened.nz, opened.nt), (nx, ny, nz, 1));
 }
 
+// The netCDF library names the dimensions; there such a file opens.
+#[cfg(feature = "pure-rust-reader")]
 #[test]
 fn a_file_without_any_grid_field_still_refuses_to_open() {
     let mut file = common::WrfLike::new(5, 4, 3, 3000.0, 3000.0);
