@@ -52,10 +52,16 @@ belongs to its `P`: with the grid spacing of a 12 km file set to 1 km, `PSFC` wa
 by up to 73. `mlcape` moved by 0.1 J/kg on average, by more than 50 J/kg in 67 of
 126,776 columns, and by 399 in one.
 
+Also fixed: `mean_wind` ended in a Rust panic where a column has no heights, as in
+files brought from another mesh onto a latitude-longitude grid, whose edges are
+missing. Such a column is now missing (NaN) in the result, and the others get their
+wind. The optional `netcdf-backend` feature of the `wrf-core` crate compiles again;
+the wheels use the Rust-only readers and are not affected.
+
 How it was checked: at 24 columns of the 111 m file `sbcape` equals the CAPE of
 a parcel handed in by hand with the pressure at the ground worked out separately.
 On two files of 3 km grids and one of 12 km all products gave the same bytes as
-`0.2.53`.
+`0.2.53`, except `mean_wind` of the one on which it used to panic.
 
 Time on a file of 1000 x 1000 columns and 59 levels with a 111 m grid, 8 threads,
 medians of 8 and 9 runs on a busy shared machine: `cape_2d` 5.22 s (`0.2.53`:
