@@ -11,7 +11,8 @@ use std::f64::consts::PI;
 
 /// Linearly interpolate a value at `target_h` from a height-sorted profile.
 ///
-/// Returns `None` if `target_h` is outside the profile range.
+/// Outside the profile range the value at its nearer end. `None` where the
+/// profile is empty or its heights are missing (NaN).
 fn interp_at_height(profile: &[f64], heights: &[f64], target_h: f64) -> Option<f64> {
     debug_assert_eq!(profile.len(), heights.len());
     let n = heights.len();
@@ -47,6 +48,8 @@ fn interp_at_height(profile: &[f64], heights: &[f64], target_h: f64) -> Option<f
 /// * `bottom_m` -- bottom of the shear layer (m AGL)
 /// * `top_m` -- top of the shear layer (m AGL)
 ///
+/// NaN where the heights are missing.
+///
 /// # Panics
 /// Panics if slices have mismatched lengths or fewer than 2 levels.
 pub fn bulk_shear(
@@ -60,10 +63,10 @@ pub fn bulk_shear(
     assert_eq!(u_prof.len(), height_prof.len());
     assert!(u_prof.len() >= 2, "need at least 2 levels");
 
-    let u_bot = interp_at_height(u_prof, height_prof, bottom_m).unwrap();
-    let v_bot = interp_at_height(v_prof, height_prof, bottom_m).unwrap();
-    let u_top = interp_at_height(u_prof, height_prof, top_m).unwrap();
-    let v_top = interp_at_height(v_prof, height_prof, top_m).unwrap();
+    let u_bot = interp_at_height(u_prof, height_prof, bottom_m).unwrap_or(f64::NAN);
+    let v_bot = interp_at_height(v_prof, height_prof, bottom_m).unwrap_or(f64::NAN);
+    let u_top = interp_at_height(u_prof, height_prof, top_m).unwrap_or(f64::NAN);
+    let v_top = interp_at_height(v_prof, height_prof, top_m).unwrap_or(f64::NAN);
 
     (u_top - u_bot, v_top - v_bot)
 }
@@ -174,7 +177,7 @@ pub fn storm_relative_helicity(
 /// * `top_m` -- top of the layer (m AGL)
 ///
 /// # Returns
-/// `(mean_u, mean_v)` in m/s.
+/// `(mean_u, mean_v)` in m/s, NaN where the heights are missing.
 ///
 /// # Panics
 /// Panics on mismatched lengths or fewer than 2 levels.
@@ -196,8 +199,8 @@ pub fn mean_wind(
     let mut vs = Vec::new();
 
     // Interpolate at bottom
-    let u_bot = interp_at_height(u_prof, height_prof, bottom_m).unwrap();
-    let v_bot = interp_at_height(v_prof, height_prof, bottom_m).unwrap();
+    let u_bot = interp_at_height(u_prof, height_prof, bottom_m).unwrap_or(f64::NAN);
+    let v_bot = interp_at_height(v_prof, height_prof, bottom_m).unwrap_or(f64::NAN);
     heights.push(bottom_m);
     us.push(u_bot);
     vs.push(v_bot);
@@ -212,8 +215,8 @@ pub fn mean_wind(
     }
 
     // Interpolate at top
-    let u_top = interp_at_height(u_prof, height_prof, top_m).unwrap();
-    let v_top = interp_at_height(v_prof, height_prof, top_m).unwrap();
+    let u_top = interp_at_height(u_prof, height_prof, top_m).unwrap_or(f64::NAN);
+    let v_top = interp_at_height(v_prof, height_prof, top_m).unwrap_or(f64::NAN);
     heights.push(top_m);
     us.push(u_top);
     vs.push(v_top);
@@ -441,6 +444,18 @@ mod tests {
         assert_close(rm_v, 4.89490770228891);
         assert_close(lm_u, 1.3070581878929506);
         assert_close(lm_v, 16.180307451519248);
+    }
+
+    #[test]
+    fn missing_heights_give_a_missing_wind_not_a_panic() {
+        let (u, v) = ([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]);
+        let gone = f64::NAN;
+        for heights in [[0.0, gone, gone], [gone, gone, gone]] {
+            let (mean_u, mean_v) = mean_wind(&u, &v, &heights, 0.0, 6000.0);
+            assert!(mean_u.is_nan() && mean_v.is_nan(), "{heights:?}");
+            let (shear_u, shear_v) = bulk_shear(&u, &v, &heights, 0.0, 6000.0);
+            assert!(shear_u.is_nan() && shear_v.is_nan(), "{heights:?}");
+        }
     }
 
     #[test]
